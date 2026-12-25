@@ -385,18 +385,16 @@ internal object TimeWidgetRenderer {
         val large = scale >= 1.6f
         val countOnly = customization.countOnly
         val padding = if (countOnly) readingPadding(widthDp) else layout.horizontalPaddingDp
-        // A host-owned Chronometer ticks every second without background alarms.
-        // Use it for Full counter when the native clock has reliable precision;
-        // retain the calendar snapshot for dates outside the supported range.
-        val counter = if (format == TimeWidgetFormat.FULL_COUNTER && clock == null) {
+        val counter = if (format == TimeWidgetFormat.FULL_COUNTER) {
             TimeWidgetCalendarReading.between(now, target)
         } else null
         val targetInstant = target.toInstant()
         val instant = now.toInstant()
         val totalHours = Duration.between(instant, targetInstant).toHours()
-        val hoursFallback = clock == null || (format != TimeWidgetFormat.FULL_COUNTER && widthDp < 220 && abs(totalHours) >= 1000)
+        val hoursFallback = clock == null || (widthDp < 220 && abs(totalHours) >= 1000)
         val snapshot = format == TimeWidgetFormat.DAYS_HOURS
-        val staticValue = snapshot || counter != null || hoursFallback
+        val hasCalendarCounterUnits = counter?.let { it.years > 0 || it.months > 0 || it.days > 0 } == true
+        val staticValue = snapshot || (counter != null && hasCalendarCounterUnits) || hoursFallback
         val locale = context.resources.configuration.locales[0]
         val numbers = NumberFormat.getIntegerInstance(locale)
         val maxClock = when {
@@ -459,9 +457,8 @@ internal object TimeWidgetRenderer {
         // The host can round line metrics up independently, including fallback glyphs.
         val valueHeight = (pixels(heightDp) - reservedHeight - pixels(2)).coerceAtLeast(1)
         val splitHeight = if (countOnly) { if (large) 135 else 86 } else if (large) 175 else 120
-        val separateClock = (countOnly || !compact) && counter != null &&
-            (counter.hours > 0 || counter.minutes > 0) && heightDp >= splitHeight &&
-            valueHeight >= pixels(35) && (counter.years > 0 || counter.months > 0 || counter.days > 0)
+        val separateClock = (countOnly || !compact) && counter != null && hasCalendarCounterUnits &&
+            heightDp >= splitHeight && valueHeight >= pixels(35)
 
         val horizontal = pixels(padding)
         val vertical = pixels(verticalPaddingDp)
@@ -486,16 +483,10 @@ internal object TimeWidgetRenderer {
         views.setViewVisibility(R.id.timeWidgetLongDays, if (staticValue) View.VISIBLE else View.GONE)
         if (counter != null) {
             val hasCalendarUnits = counter.years > 0 || counter.months > 0 || counter.days > 0
-            val clockLabel = when {
-                counter.hours > 0 -> context.getString(R.string.widget_counter_subday,
-                    numbers.format(counter.hours), numbers.format(counter.minutes))
-                counter.minutes > 0 -> context.getString(R.string.widget_counter_minutes,
-                    numbers.format(counter.minutes))
-                instant == targetInstant -> context.getString(R.string.widget_counter_minutes, numbers.format(0))
-                !hasCalendarUnits ->
-                    context.getString(R.string.widget_counter_under_minute)
-                else -> ""
-            }
+            val clockLabel = String.format(
+                java.util.Locale.ROOT, "%02d:%02d:%02d",
+                counter.hours, counter.minutes, counter.seconds,
+            )
             val calendarLabel = buildList {
                 if (counter.years > 0) add(context.getString(R.string.widget_counter_years, numbers.format(counter.years)))
                 if (counter.months > 0) add(context.getString(R.string.widget_counter_months, numbers.format(counter.months)))
@@ -506,14 +497,8 @@ internal object TimeWidgetRenderer {
                 counter.remaining -> "↓ "
                 else -> "↑ "
             }
-            val underMinute = !hasCalendarUnits && counter.hours == 0L && counter.minutes == 0L
+            val underMinute = !hasCalendarUnits && counter.hours == 0L && counter.minutes == 0L && counter.seconds < 60L
             val approximate = if (underMinute) "" else "≈ "
-            val value = direction + approximate + when {
-                separateClock -> calendarLabel
-                calendarLabel.isNotEmpty() -> listOf(calendarLabel, clockLabel)
-                    .filter(String::isNotEmpty).joinToString(" · ")
-                else -> clockLabel
-            }
             val spokenValue = if (instant == targetInstant) clockLabel else context.getString(
                 if (counter.remaining) R.string.widget_snapshot_remaining else R.string.widget_snapshot_elapsed,
                 listOf(calendarLabel, clockLabel).filter(String::isNotEmpty).joinToString(", "),
@@ -522,16 +507,46 @@ internal object TimeWidgetRenderer {
             // Leave one secondary line of headroom for the final date row.
             val readingHeight = if (separateClock && !countOnly) (valueHeight - dateHeight).coerceAtLeast(1) else valueHeight
             val subdayHeight = if (separateClock) readingHeight / 3 else 0
-            views.setTextViewText(R.id.timeWidgetLongDays, value)
-            views.setContentDescription(R.id.timeWidgetLongDays,
-                if (countOnly) "$spokenValue. $dateDescription" else spokenValue)
-            views.setTextViewTextSize(R.id.timeWidgetLongDays, TypedValue.COMPLEX_UNIT_SP,
-                fitTextSp(value, mainFace, metrics, widthPx, readingHeight - subdayHeight, maxClock))
+            if (hasCalendarUnits) {
+                views.setViewVisibility(R.id.timeWidgetLongDays, View.VISIBLE)
+                views.setTextViewText(R.id.timeWidgetLongDays, direction + approximate + calendarLabel)
+                views.setContentDescription(R.id.timeWidgetLongDays,
+                    if (countOnly) "$spokenValue. $dateDescription" else spokenValue)
+                views.setTextViewTextSize(R.id.timeWidgetLongDays, TypedValue.COMPLEX_UNIT_SP,
+                    fitTextSp(direction + approximate + calendarLabel, mainFace, metrics,
+                        widthPx, readingHeight - subdayHeight, maxClock))
+            } else {
+                views.setViewVisibility(R.id.timeWidgetLongDays, View.GONE)
+            }
             if (separateClock) {
                 views.setViewVisibility(R.id.timeWidgetSubday, View.VISIBLE)
-                views.setTextViewText(R.id.timeWidgetSubday, clockLabel)
+                val subdayTarget = now.plusSeconds(
+                    (if (counter.remaining) 1L else -1L) *
+                        (counter.hours * 3_600L + counter.minutes * 60L + counter.seconds)
+                )
+                val subdayPlan = TimeWidgetClockPolicy.plan(
+                    instant, subdayTarget.toInstant(), SystemClock.elapsedRealtime(), event.countMode)
+                if (subdayPlan != null) {
+                    views.setChronometer(R.id.timeWidgetSubday, subdayPlan.elapsedRealtimeBase,
+                        if (counter.hours == 0L) "00:%s" else "%s", true)
+                    views.setChronometerCountDown(R.id.timeWidgetSubday, counter.remaining)
+                } else {
+                    views.setTextViewText(R.id.timeWidgetSubday, clockLabel)
+                }
                 views.setTextViewTextSize(R.id.timeWidgetSubday, TypedValue.COMPLEX_UNIT_SP,
                     fitTextSp(clockLabel, mainFace, metrics, widthPx, subdayHeight, maxClock * 0.64f))
+            } else if (!hasCalendarUnits && clock != null) {
+                views.setViewVisibility(R.id.timeWidgetClock, View.VISIBLE)
+                views.setChronometer(R.id.timeWidgetClock, clock.elapsedRealtimeBase,
+                    if (counter.hours == 0L) "00:%s" else "%s", true)
+                views.setChronometerCountDown(R.id.timeWidgetClock, counter.remaining)
+                views.setTextViewTextSize(R.id.timeWidgetClock, TypedValue.COMPLEX_UNIT_SP,
+                    liveClockTextSizeSp(context, widthDp, padding, maxClock, instant, targetInstant))
+            } else if (!hasCalendarUnits) {
+                views.setViewVisibility(R.id.timeWidgetLongDays, View.VISIBLE)
+                views.setTextViewText(R.id.timeWidgetLongDays, direction + clockLabel)
+                views.setTextViewTextSize(R.id.timeWidgetLongDays, TypedValue.COMPLEX_UNIT_SP,
+                    fitTextSp(direction + clockLabel, mainFace, metrics, widthPx, valueHeight, maxClock))
             }
         } else if (staticValue) {
             val value = if (snapshot) {

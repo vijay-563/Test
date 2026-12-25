@@ -367,7 +367,7 @@
     <string name="widget_days_info">以日历天数计算距指定日期还有几天，或从该日起已过几天。这是光阴计最初的小组件。</string>
     <string name="widget_dayclock_info">显示大致的天数和小时数，下方为事件日期。数值会定期更新。\n约 3 天 6 小时</string>
     <string name="widget_full_counter">完整计时（2×1）</string>
-    <string name="widget_full_counter_info">显示年、月、天、小时和分钟，下方为事件日期。数值会定期更新。\n3 天 · 7 小时 42 分钟</string>
+    <string name="widget_full_counter_info">显示年、月、天、小时、分钟和秒，下方为事件日期。秒数实时更新。\n3 天 · 07:42:18</string>
     <string name="widget_snapshot_stamp">上次计算：%1$s</string>
     <string name="widget_snapshot_under_hour">不足 1 小时</string>
     <string name="widget_snapshot_days_hours">约 %1$s 天 %2$s 小时</string>

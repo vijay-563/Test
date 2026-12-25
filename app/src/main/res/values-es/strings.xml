@@ -204,7 +204,7 @@
     <string name="widget_days_info">Contá los días de calendario que faltan o que transcurrieron desde una fecha. Es el widget original de CountAway.</string>
     <string name="widget_dayclock_info">Días y horas aproximados. La fecha de abajo es la del evento. El valor se actualiza periódicamente.\n≈ 3 d 6 h</string>
     <string name="widget_full_counter">Contador completo (2×1)</string>
-    <string name="widget_full_counter_info">Años, meses, días, horas y minutos, con la fecha del evento debajo. El valor se actualiza periódicamente.\n3 d · 7 h 42 min</string>
+    <string name="widget_full_counter_info">Años, meses, días, horas, minutos y segundos, con la fecha del evento debajo. Los segundos se actualizan en vivo.\n3 d · 07:42:18</string>
     <string name="widget_snapshot_stamp">Último cálculo %1$s</string>
     <string name="widget_snapshot_under_hour">Menos de 1 h</string>
     <string name="widget_snapshot_days_hours">≈ %1$s d %2$s h</string>

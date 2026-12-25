@@ -122,7 +122,7 @@
             android:ellipsize="none"
             android:textColor="@color/widget_dark_accent" />
 
-        <TextView
+        <Chronometer
             android:id="@+id/timeWidgetSubday"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"

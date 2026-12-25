@@ -1,0 +1,1644 @@
+name: CountAway Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Release action
+        required: true
+        default: release-candidate
+        type: choice
+        options:
+          - release-candidate
+          - prepare-draft-release
+      expected_sha:
+        description: Exact 40-character commit SHA expected for this manual run
+        required: true
+        type: string
+  push:
+    tags:
+      - "v*"
+
+concurrency:
+  group: countaway-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-signed-apk:
+    name: Build signed APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      ANDROID_BUILD_TOOLS_VERSION: "34.0.0"
+      BUNDLETOOL_VERSION: "1.18.3"
+      BUNDLETOOL_SHA256: "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29"
+      EXPECTED_SIGNING_CERT_SHA256: "dfbf9e4ba5b71bc4f7e70ee58f514410f90fb1aee9e9ebe522af68ad93cad42a"
+      PACKAGE_ID: "com.santiagorodriguez.countaway"
+      PREVIOUS_PUBLIC_VERSION: "1.2.9"
+      PREVIOUS_PUBLIC_APK_BYTES: "895122"
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      version_code: ${{ steps.version.outputs.version_code }}
+      source_sha: ${{ steps.version.outputs.source_sha }}
+      prepare_release: ${{ steps.version.outputs.prepare_release }}
+      unsigned_apk_sha256: ${{ steps.apk.outputs.unsigned_apk_sha256 }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Validate localization sources
+        run: python3 scripts/verify-localizations.py
+
+      - name: Self-test Play screenshot staging
+        run: python3 scripts/test-play-screenshot-staging.py
+
+      - name: Prepare and validate reusable Play assets
+        run: |
+          set -euo pipefail
+          python3 scripts/prepare-play-assets.py --output-dir play-readiness/store-assets --include-phone-screenshots
+          python3 scripts/verify-play-assets.py icon play-readiness/store-assets/icon.png
+          python3 scripts/verify-play-assets.py feature play-readiness/store-assets/featureGraphic.png
+          python3 scripts/verify-play-assets.py screenshot play-readiness/store-assets/phoneScreenshots/*.png
+          (cd play-readiness/store-assets && sha256sum -c phoneScreenshots.sha256)
+
+      - name: Resolve release version
+        id: version
+        env:
+          REQUESTED_MODE: ${{ inputs.mode }}
+          EXPECTED_MANUAL_SHA: ${{ inputs.expected_sha }}
+        run: |
+          set -euo pipefail
+
+          mapfile -t VERSION_NAMES < <(
+            sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts
+          )
+          mapfile -t VERSION_CODES < <(
+            sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' app/build.gradle.kts
+          )
+
+          if [[ "${#VERSION_NAMES[@]}" -ne 1 ]]; then
+            echo "Expected exactly one versionName in app/build.gradle.kts, found ${#VERSION_NAMES[@]}" >&2
+            exit 1
+          fi
+          if [[ "${#VERSION_CODES[@]}" -ne 1 ]]; then
+            echo "Expected exactly one versionCode in app/build.gradle.kts, found ${#VERSION_CODES[@]}" >&2
+            exit 1
+          fi
+
+          APP_VERSION="${VERSION_NAMES[0]}"
+          VERSION_CODE="${VERSION_CODES[0]}"
+
+          if [[ ! "${APP_VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid app versionName: ${APP_VERSION}" >&2
+            exit 1
+          fi
+          if [[ ! "${VERSION_CODE}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "Invalid app versionCode: ${VERSION_CODE}" >&2
+            exit 1
+          fi
+
+          case "${GITHUB_EVENT_NAME}" in
+            workflow_dispatch)
+              if [[ "${GITHUB_REF_TYPE}" != "branch" ]]; then
+                echo "Manual release runs must run from a branch, got ${GITHUB_REF_TYPE}: ${GITHUB_REF}" >&2
+                exit 1
+              fi
+              if [[ ! "${EXPECTED_MANUAL_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "Manual release runs require the exact 40-character source SHA" >&2
+                exit 1
+              fi
+              if [[ "${GITHUB_SHA}" != "${EXPECTED_MANUAL_SHA}" ]]; then
+                echo "Selected ref resolved to ${GITHUB_SHA}, expected ${EXPECTED_MANUAL_SHA}" >&2
+                exit 1
+              fi
+
+              SELECTED_BRANCH="${GITHUB_REF_NAME}"
+              git fetch --no-tags origin "+refs/heads/${SELECTED_BRANCH}:refs/remotes/origin/${SELECTED_BRANCH}"
+              REMOTE_SELECTED_SHA="$(git rev-parse "refs/remotes/origin/${SELECTED_BRANCH}")"
+              if [[ "${GITHUB_SHA}" != "${REMOTE_SELECTED_SHA}" ]]; then
+                echo "Selected branch ${SELECTED_BRANCH} moved to ${REMOTE_SELECTED_SHA}; expected current run SHA ${GITHUB_SHA}" >&2
+                exit 1
+              fi
+
+              VERSION="${APP_VERSION}"
+              EXPECTED_RELEASE_BRANCH="release/${VERSION}"
+              case "${REQUESTED_MODE}" in
+                release-candidate)
+                  PREPARE_RELEASE="false"
+                  ;;
+                prepare-draft-release)
+                  if [[ "${SELECTED_BRANCH}" != "main" && "${SELECTED_BRANCH}" != "${EXPECTED_RELEASE_BRANCH}" ]]; then
+                    echo "Draft release preparation must run from main or ${EXPECTED_RELEASE_BRANCH}, got: ${SELECTED_BRANCH}" >&2
+                    exit 1
+                  fi
+                  PREPARE_RELEASE="true"
+                  ;;
+                *)
+                  echo "Unsupported release mode: ${REQUESTED_MODE}" >&2
+                  exit 1
+                  ;;
+              esac
+              ;;
+            push)
+              if [[ "${GITHUB_REF_TYPE}" != "tag" || ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+                echo "Release preparation requires a stable semantic tag such as v1.2.3, got: ${GITHUB_REF}" >&2
+                exit 1
+              fi
+              VERSION="${GITHUB_REF_NAME#v}"
+              if [[ "${VERSION}" != "${APP_VERSION}" ]]; then
+                echo "Tag version ${VERSION} does not match app versionName ${APP_VERSION}" >&2
+                exit 1
+              fi
+              PREPARE_RELEASE="true"
+              ;;
+            *)
+              echo "Unsupported release event: ${GITHUB_EVENT_NAME}" >&2
+              exit 1
+              ;;
+          esac
+
+          printf 'version=%s\n' "${VERSION}" >> "${GITHUB_OUTPUT}"
+          printf 'version_code=%s\n' "${VERSION_CODE}" >> "${GITHUB_OUTPUT}"
+          printf 'source_sha=%s\n' "${GITHUB_SHA}" >> "${GITHUB_OUTPUT}"
+          printf 'prepare_release=%s\n' "${PREPARE_RELEASE}" >> "${GITHUB_OUTPUT}"
+          printf 'VERSION=%s\n' "${VERSION}" >> "${GITHUB_ENV}"
+          printf 'VERSION_CODE=%s\n' "${VERSION_CODE}" >> "${GITHUB_ENV}"
+          printf 'PREPARE_RELEASE=%s\n' "${PREPARE_RELEASE}" >> "${GITHUB_ENV}"
+
+      - name: Require fresh screenshots before drafting or publishing
+        if: steps.version.outputs.prepare_release == 'true'
+        run: |
+          set -euo pipefail
+          python3 scripts/verify-release-screenshots.py --version "${{ steps.version.outputs.version }}"
+          locales="$(python3 scripts/verify-localizations.py --print-fdroid-locales)"
+          test -n "$locales"
+          while IFS= read -r locale; do
+            for slot in 1 2 3 4 5 6; do
+              screenshot="fastlane/metadata/android/${locale}/images/phoneScreenshots/${slot}.png"
+              if [[ ! -s "$screenshot" ]]; then
+                echo "Missing release screenshot: $screenshot" >&2
+                exit 1
+              fi
+            done
+          done <<< "$locales"
+
+      - name: Set up JDK
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
+
+      - name: Validate source and runtime contracts
+        run: |
+          set -euo pipefail
+
+          test "$(git rev-parse HEAD)" = "${GITHUB_SHA}"
+          test -s "docs/assets/branding/countaway.webp"
+          grep -Fq 'android:allowBackup="false"' app/src/main/AndroidManifest.xml
+          grep -Fq 'android:dataExtractionRules="@xml/data_extraction_rules"' app/src/main/AndroidManifest.xml
+          grep -Fq 'android:fullBackupContent="@xml/backup_rules"' app/src/main/AndroidManifest.xml
+          test -s "app/src/main/res/xml/data_extraction_rules.xml"
+          test -s "app/src/main/res/xml/backup_rules.xml"
+          grep -Fq 'applicationId = "com.santiagorodriguez.countaway"' app/build.gradle.kts
+          grep -Fq 'minSdk = 26' app/build.gradle.kts
+          grep -Fq 'targetSdk = 36' app/build.gradle.kts
+          grep -Fq 'compileSdk = 36' app/build.gradle.kts
+          grep -Fq 'isMinifyEnabled = true' app/build.gradle.kts
+          grep -Fq 'isShrinkResources = true' app/build.gradle.kts
+
+          mkdir -p release-evidence
+          RUNTIME_REPORT="release-evidence/CountAway-v${VERSION}-runtime-dependencies.txt"
+          ./gradlew -q :app:dependencies --configuration releaseRuntimeClasspath --console=plain > "${RUNTIME_REPORT}"
+
+          if grep -Eq '^[[:space:]]*(implementation|api|runtimeOnly|releaseImplementation|releaseRuntimeOnly)[[:space:]]*\(' app/build.gradle.kts; then
+            echo "Unexpected app-declared release runtime dependency found in app/build.gradle.kts" >&2
+            exit 1
+          fi
+
+          mapfile -t RUNTIME_MODULES < <(
+            grep -Eo '([A-Za-z0-9_.-]+:){2}[A-Za-z0-9_.+-]+' "${RUNTIME_REPORT}" | sort -u
+          )
+          mapfile -t EXPECTED_RUNTIME_MODULES < <(
+            printf '%s\n' \
+              "org.jetbrains.kotlin:kotlin-stdlib:2.2.10" \
+              "org.jetbrains:annotations:13.0" \
+              | sort
+          )
+          if [[ "${RUNTIME_MODULES[*]}" != "${EXPECTED_RUNTIME_MODULES[*]}" ]]; then
+            echo "Unexpected release runtime classpath:" >&2
+            printf '  %s\n' "${RUNTIME_MODULES[@]}" >&2
+            echo "Expected only the AGP/Kotlin baseline:" >&2
+            printf '  %s\n' "${EXPECTED_RUNTIME_MODULES[@]}" >&2
+            exit 1
+          fi
+
+          RUNTIME_MODULES_CSV="$(IFS=,; echo "${RUNTIME_MODULES[*]}")"
+          {
+            echo "source_sha=${GITHUB_SHA}"
+            echo "github_ref=${GITHUB_REF}"
+            echo "event_name=${GITHUB_EVENT_NAME}"
+            echo "version=${VERSION}"
+            echo "version_code=${VERSION_CODE}"
+            echo "app_declared_runtime_dependencies=none"
+            echo "release_runtime_modules=${RUNTIME_MODULES_CSV}"
+          } > "release-evidence/CountAway-v${VERSION}-source.txt"
+
+      - name: Install pinned Android signing tools
+        run: |
+          set -euo pipefail
+
+          SDKMANAGER="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          test -x "${SDKMANAGER}"
+          "${SDKMANAGER}" --install "build-tools;${ANDROID_BUILD_TOOLS_VERSION}" >/dev/null
+
+          BUILD_TOOLS_DIR="${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}"
+          test -x "${BUILD_TOOLS_DIR}/zipalign"
+          test -x "${BUILD_TOOLS_DIR}/apksigner"
+          test -x "${BUILD_TOOLS_DIR}/aapt"
+          "${BUILD_TOOLS_DIR}/apksigner" version
+
+      - name: Verify initial F-Droid publication gate
+        if: steps.version.outputs.prepare_release == 'true'
+        run: |
+          set -euo pipefail
+
+          BUILD_TOOLS_DIR="${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}"
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+          AAPT="${BUILD_TOOLS_DIR}/aapt"
+          GATE_DIR="${RUNNER_TEMP}/countaway-fdroid-gate"
+          mkdir -p "${GATE_DIR}" release-evidence
+
+          PACKAGE_JSON="${GATE_DIR}/package.json"
+          curl --fail --location --silent --show-error --retry 2             "https://f-droid.org/api/v1/packages/${PACKAGE_ID}"             --output "${PACKAGE_JSON}"
+
+          jq -e --arg package "${PACKAGE_ID}"             '.packageName == $package and (.packages | length > 0)'             "${PACKAGE_JSON}" >/dev/null
+
+          FDROID_VERSION_CODE="$(
+            jq -r '[.packages[].versionCode] | max // empty' "${PACKAGE_JSON}"
+          )"
+          if [[ ! "${FDROID_VERSION_CODE}" =~ ^[1-9][0-9]*$ ]]; then
+            echo "F-Droid API did not expose a published CountAway version code" >&2
+            exit 1
+          fi
+
+          FDROID_VERSION_NAME="$(
+            jq -r --argjson code "${FDROID_VERSION_CODE}"               '.packages[] | select(.versionCode == $code) | .versionName'               "${PACKAGE_JSON}" | head -n 1
+          )"
+          if [[ -z "${FDROID_VERSION_NAME}" || "${FDROID_VERSION_NAME}" == "null" ]]; then
+            echo "F-Droid API did not expose a published CountAway version name" >&2
+            exit 1
+          fi
+
+          FDROID_APK="${GATE_DIR}/${PACKAGE_ID}_${FDROID_VERSION_CODE}.apk"
+          FDROID_APK_URL="https://f-droid.org/repo/${PACKAGE_ID}_${FDROID_VERSION_CODE}.apk"
+          curl --fail --location --silent --show-error --retry 2             "${FDROID_APK_URL}"             --output "${FDROID_APK}"
+          test -s "${FDROID_APK}"
+
+          FDROID_SIGNING_REPORT="${GATE_DIR}/signing.txt"
+          "${APKSIGNER}" verify --verbose --print-certs "${FDROID_APK}"             | tee "${FDROID_SIGNING_REPORT}"
+
+          FDROID_CERT_SHA256="$(
+            sed -nE 's/^Signer #1 certificate SHA-256 digest: ([[:xdigit:]]+)$/\1/p'               "${FDROID_SIGNING_REPORT}"               | head -n 1               | tr '[:upper:]' '[:lower:]'
+          )"
+          if [[ "${FDROID_CERT_SHA256}" != "${EXPECTED_SIGNING_CERT_SHA256}" ]]; then
+            echo "Published F-Droid APK signing identity does not match CountAway" >&2
+            exit 1
+          fi
+
+          "${AAPT}" dump badging "${FDROID_APK}" > "${GATE_DIR}/badging.txt"
+          grep -Fq "package: name='${PACKAGE_ID}'" "${GATE_DIR}/badging.txt"
+
+          {
+            echo "status=pass"
+            echo "package=${PACKAGE_ID}"
+            echo "published_version=${FDROID_VERSION_NAME}"
+            echo "published_version_code=${FDROID_VERSION_CODE}"
+            echo "apk_url=${FDROID_APK_URL}"
+            echo "signing_cert_sha256=${FDROID_CERT_SHA256}"
+            echo "checked_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "note=APK download and signing identity verified; install smoke test remains a manual release gate."
+          } > "release-evidence/CountAway-fdroid-gate.txt"
+
+      - name: Self-test public Site HTML validation
+        if: steps.version.outputs.prepare_release == 'true'
+        run: python3 scripts/test-verify-public-sites.py
+
+      - name: Validate release metadata
+        run: |
+          set -euo pipefail
+
+          grep -Fqx "## ${VERSION}" CHANGELOG.md
+          test -s "docs/releases/${VERSION}.md"
+          test ! -d "fastlane/metadata/android/en"
+          mapfile -t STORE_LOCALES < <(python3 scripts/verify-localizations.py --print-fdroid-locales)
+          for locale in "${STORE_LOCALES[@]}"; do
+            TITLE="fastlane/metadata/android/${locale}/title.txt"
+            SHORT_DESCRIPTION="fastlane/metadata/android/${locale}/short_description.txt"
+            FULL_DESCRIPTION="fastlane/metadata/android/${locale}/full_description.txt"
+            CHANGELOG="fastlane/metadata/android/${locale}/changelogs/${VERSION_CODE}.txt"
+
+            test -s "${TITLE}"
+            test -s "${SHORT_DESCRIPTION}"
+            test -s "${FULL_DESCRIPTION}"
+            test -s "${CHANGELOG}"
+
+            test "$(wc -m < "${TITLE}")" -le 31
+            test "$(wc -m < "${SHORT_DESCRIPTION}")" -le 81
+            test "$(wc -m < "${FULL_DESCRIPTION}")" -le 4001
+            test "$(wc -m < "${CHANGELOG}")" -le 501
+          done
+
+          echo "release_metadata=PASS locale_files_and_lengths"
+
+          if [[ "${PREPARE_RELEASE}" == "true" ]]; then
+            test -s PRIVACY.md
+            PROJECT_URL="https://countaway.cajapersonal.org/"
+            PRIVACY_URL="https://countaway.cajapersonal.org/privacy/"
+
+            grep -Fq 'PROJECT_WEBSITE = "https://countaway.cajapersonal.org/"' app/src/main/java/com/santiagorodriguez/countaway/ui/AboutActivity.kt
+            grep -Fq "${PRIVACY_URL}" app/src/main/res/values/about_polish_strings.xml
+
+            echo "public_site=CHECK project_and_privacy"
+            curl --fail --location --silent --show-error --retry 2               "${PROJECT_URL}"               --output "${RUNNER_TEMP}/countaway-project-site.html"
+            test -s "${RUNNER_TEMP}/countaway-project-site.html"
+
+            curl --fail --location --silent --show-error --retry 2               "${PRIVACY_URL}"               --output "${RUNNER_TEMP}/countaway-privacy-policy.html"
+            test -s "${RUNNER_TEMP}/countaway-privacy-policy.html"
+            python3 scripts/verify-public-sites.py --project-html "${RUNNER_TEMP}/countaway-project-site.html" --privacy-html "${RUNNER_TEMP}/countaway-privacy-policy.html"
+
+            grep -Fqx '# CountAway Privacy Policy' PRIVACY.md
+            grep -Fqx '## English' PRIVACY.md
+            grep -Fqx '## Español' PRIVACY.md
+            grep -Fqx '## Català' PRIVACY.md
+
+            declare -a SCREENSHOTS=(
+              "fastlane/metadata/android/en-US/images/phoneScreenshots/1.png"
+              "fastlane/metadata/android/en-US/images/phoneScreenshots/2.png"
+              "fastlane/metadata/android/en-US/images/phoneScreenshots/3.png"
+              "fastlane/metadata/android/en-US/images/phoneScreenshots/4.png"
+              "fastlane/metadata/android/en-US/images/phoneScreenshots/5.png"
+              "fastlane/metadata/android/en-US/images/phoneScreenshots/6.png"
+            )
+            for screenshot in "${SCREENSHOTS[@]}"; do
+              test -s "${screenshot}"
+              file "${screenshot}" | grep -Fq "PNG image data"
+            done
+            sha256sum "${SCREENSHOTS[@]}" > "release-evidence/CountAway-v${VERSION}-screenshots.sha256"
+
+            python3 scripts/verify-readme-screenshots.py
+          fi
+
+      - name: Build optimized release
+        run: ./gradlew clean test lint assembleDebugAndroidTest assembleRelease bundleRelease --stacktrace
+
+      - name: Validate Play-readiness bundle
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+        run: |
+          set -euo pipefail
+
+          AAB="app/build/outputs/bundle/release/app-release.aab"
+          BUNDLETOOL_JAR="${RUNNER_TEMP}/bundletool-all-${BUNDLETOOL_VERSION}.jar"
+          test -s "${AAB}"
+          unzip -Z1 "${AAB}" > "${RUNNER_TEMP}/countaway-aab-files.txt"
+          grep -Fxq "BundleConfig.pb" "${RUNNER_TEMP}/countaway-aab-files.txt"
+          grep -Fxq "base/manifest/AndroidManifest.xml" "${RUNNER_TEMP}/countaway-aab-files.txt"
+          grep -Eq '^base/dex/classes([0-9]*)?\.dex$' "${RUNNER_TEMP}/countaway-aab-files.txt"
+
+          curl --fail --location --silent --show-error --retry 2 \
+            "https://github.com/google/bundletool/releases/download/${BUNDLETOOL_VERSION}/bundletool-all-${BUNDLETOOL_VERSION}.jar" \
+            --output "${BUNDLETOOL_JAR}"
+          echo "${BUNDLETOOL_SHA256}  ${BUNDLETOOL_JAR}" | sha256sum --check -
+          java -jar "${BUNDLETOOL_JAR}" validate --bundle="${AAB}"
+          bash scripts/verify-bundle-languages.sh "${AAB}" "${BUNDLETOOL_JAR}" "play-readiness/bundle-languages"
+
+          ACTUAL_PACKAGE_ID="$(
+            java -jar "${BUNDLETOOL_JAR}" dump manifest --bundle="${AAB}" --module=base --xpath=/manifest/@package | tr -d '\r\n'
+          )"
+          ACTUAL_VERSION_NAME="$(
+            java -jar "${BUNDLETOOL_JAR}" dump manifest --bundle="${AAB}" --module=base --xpath=/manifest/@android:versionName | tr -d '\r\n'
+          )"
+          ACTUAL_VERSION_CODE="$(
+            java -jar "${BUNDLETOOL_JAR}" dump manifest --bundle="${AAB}" --module=base --xpath=/manifest/@android:versionCode | tr -d '\r\n'
+          )"
+
+          [[ "${ACTUAL_PACKAGE_ID}" == "${PACKAGE_ID}" ]] || {
+            echo "AAB package mismatch: ${ACTUAL_PACKAGE_ID} != ${PACKAGE_ID}" >&2
+            exit 1
+          }
+          [[ "${ACTUAL_VERSION_NAME}" == "${VERSION}" ]] || {
+            echo "AAB versionName mismatch: ${ACTUAL_VERSION_NAME} != ${VERSION}" >&2
+            exit 1
+          }
+          [[ "${ACTUAL_VERSION_CODE}" == "${VERSION_CODE}" ]] || {
+            echo "AAB versionCode mismatch: ${ACTUAL_VERSION_CODE} != ${VERSION_CODE}" >&2
+            exit 1
+          }
+
+          mkdir -p play-readiness
+          cp "${AAB}" "play-readiness/CountAway-v${VERSION}-play-readiness.aab"
+          (
+            cd play-readiness
+            sha256sum "CountAway-v${VERSION}-play-readiness.aab"               > "CountAway-v${VERSION}-play-readiness.aab.sha256"
+          )
+          {
+            echo "source_sha=${GITHUB_SHA}"
+            echo "application_id=${ACTUAL_PACKAGE_ID}"
+            echo "version=${ACTUAL_VERSION_NAME}"
+            echo "version_code=${ACTUAL_VERSION_CODE}"
+            echo "bundletool_version=${BUNDLETOOL_VERSION}"
+            echo "bundletool_sha256=${BUNDLETOOL_SHA256}"
+            echo "aab_sha256=$(sha256sum "${AAB}" | awk '{print $1}')"
+            echo "aab_bytes=$(stat -c%s "${AAB}")"
+            echo "purpose=play-readiness-validation"
+            echo "public_release_asset=false"
+            echo "play_upload_signing=deferred"
+          } > "play-readiness/CountAway-v${VERSION}-play-readiness.txt"
+
+      - name: Sign and verify APK
+        id: apk
+        env:
+          COUNTAWAY_RELEASE_KEYSTORE_B64: ${{ secrets.COUNTAWAY_RELEASE_KEYSTORE_B64 }}
+          COUNTAWAY_RELEASE_STORE_PASSWORD: ${{ secrets.COUNTAWAY_RELEASE_STORE_PASSWORD }}
+          COUNTAWAY_RELEASE_KEY_ALIAS: ${{ secrets.COUNTAWAY_RELEASE_KEY_ALIAS }}
+          COUNTAWAY_RELEASE_KEY_PASSWORD: ${{ secrets.COUNTAWAY_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          test -n "${COUNTAWAY_RELEASE_KEYSTORE_B64}"
+          test -n "${COUNTAWAY_RELEASE_STORE_PASSWORD}"
+          test -n "${COUNTAWAY_RELEASE_KEY_ALIAS}"
+          test -n "${COUNTAWAY_RELEASE_KEY_PASSWORD}"
+
+          BUILD_TOOLS_DIR="${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}"
+          ZIPALIGN="${BUILD_TOOLS_DIR}/zipalign"
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+          AAPT="${BUILD_TOOLS_DIR}/aapt"
+
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          test -f "${UNSIGNED_APK}"
+          test -s "app/build/outputs/mapping/release/mapping.txt"
+
+          SIGNING_DIR="${RUNNER_TEMP}/countaway-signing"
+          DIST_DIR="${GITHUB_WORKSPACE}/dist"
+          mkdir -p "${SIGNING_DIR}" "${DIST_DIR}"
+
+          KEYSTORE="${SIGNING_DIR}/countaway-release.jks"
+          printf '%s' "${COUNTAWAY_RELEASE_KEYSTORE_B64}" | base64 --decode > "${KEYSTORE}"
+          chmod 600 "${KEYSTORE}"
+
+          APK_NAME="CountAway-v${VERSION}.apk"
+          FINAL_APK="${DIST_DIR}/${APK_NAME}"
+          SIGNING_REPORT="${DIST_DIR}/CountAway-v${VERSION}-signing.txt"
+          BADGING_REPORT="${DIST_DIR}/CountAway-v${VERSION}-badging.txt"
+          PERMISSIONS_REPORT="${DIST_DIR}/CountAway-v${VERSION}-permissions.txt"
+          VERIFICATION_REPORT="${DIST_DIR}/CountAway-v${VERSION}-verification.txt"
+          SIZE_REPORT="${DIST_DIR}/CountAway-v${VERSION}-size-comparison.txt"
+          RUNTIME_REPORT="release-evidence/CountAway-v${VERSION}-runtime-dependencies.txt"
+
+          UNSIGNED_APK_SHA256="$(sha256sum "${UNSIGNED_APK}" | awk '{print $1}')"
+          printf 'unsigned_apk_sha256=%s\n' "${UNSIGNED_APK_SHA256}" >> "${GITHUB_OUTPUT}"
+
+          # AGP already aligns APK output. Verify it rather than rewriting the archive.
+          "${ZIPALIGN}" -c -v 4 "${UNSIGNED_APK}"
+
+          "${APKSIGNER}" sign             --ks "${KEYSTORE}"             --ks-key-alias "${COUNTAWAY_RELEASE_KEY_ALIAS}"             --ks-pass env:COUNTAWAY_RELEASE_STORE_PASSWORD             --key-pass env:COUNTAWAY_RELEASE_KEY_PASSWORD             --out "${FINAL_APK}"             "${UNSIGNED_APK}"
+
+          "${ZIPALIGN}" -c -v 4 "${FINAL_APK}"
+          "${APKSIGNER}" verify --verbose --print-certs "${FINAL_APK}" | tee "${SIGNING_REPORT}"
+
+          ACTUAL_SIGNING_CERT_SHA256="$(
+            sed -nE 's/^Signer #1 certificate SHA-256 digest: ([[:xdigit:]]+)$/\1/p' "${SIGNING_REPORT}"               | head -n 1               | tr '[:upper:]' '[:lower:]'
+          )"
+          if [[ -z "${ACTUAL_SIGNING_CERT_SHA256}" ]]; then
+            echo "Could not read signer SHA-256 fingerprint from apksigner output" >&2
+            exit 1
+          fi
+          if [[ "${ACTUAL_SIGNING_CERT_SHA256}" != "${EXPECTED_SIGNING_CERT_SHA256}" ]]; then
+            echo "Unexpected signing certificate SHA-256: ${ACTUAL_SIGNING_CERT_SHA256}" >&2
+            exit 1
+          fi
+
+          "${AAPT}" dump badging "${FINAL_APK}" | tee "${BADGING_REPORT}"
+          grep -Fq "package: name='${PACKAGE_ID}'" "${BADGING_REPORT}"
+          grep -Fq "versionCode='${VERSION_CODE}' versionName='${VERSION}'" "${BADGING_REPORT}"
+          grep -Fq "sdkVersion:'26'" "${BADGING_REPORT}"
+          grep -Fq "targetSdkVersion:'36'" "${BADGING_REPORT}"
+          grep -Fq "compileSdkVersion='36'" "${BADGING_REPORT}"
+
+          mapfile -t ACTUAL_PERMISSIONS < <(
+            sed -nE "s/^uses-permission: name='([^']+)'.*/\1/p" "${BADGING_REPORT}" | sort -u
+          )
+          mapfile -t EXPECTED_PERMISSIONS < <(
+            printf '%s\n'               "android.permission.POST_NOTIFICATIONS"               "android.permission.RECEIVE_BOOT_COMPLETED"               | sort
+          )
+          if [[ "${ACTUAL_PERMISSIONS[*]}" != "${EXPECTED_PERMISSIONS[*]}" ]]; then
+            echo "Unexpected release permission surface:" >&2
+            printf '  %s\n' "${ACTUAL_PERMISSIONS[@]}" >&2
+            exit 1
+          fi
+          printf '%s\n' "${ACTUAL_PERMISSIONS[@]}" > "${PERMISSIONS_REPORT}"
+
+          if unzip -Z1 "${FINAL_APK}" | grep -Eq '^lib/.+\.so$'; then
+            echo "Unexpected native library found in release APK" >&2
+            unzip -Z1 "${FINAL_APK}" | grep -E '^lib/.+\.so$' >&2
+            exit 1
+          fi
+
+          test -s "${RUNTIME_REPORT}"
+          cp "${RUNTIME_REPORT}" "${DIST_DIR}/CountAway-v${VERSION}-runtime-dependencies.txt"
+          RUNTIME_MODULES_CSV="$(
+            grep -Eo '([A-Za-z0-9_.-]+:){2}[A-Za-z0-9_.+-]+' "${RUNTIME_REPORT}"               | sort -u               | paste -sd, -
+          )"
+
+          APK_SHA256="$(sha256sum "${FINAL_APK}" | awk '{print $1}')"
+          APK_BYTES="$(stat -c%s "${FINAL_APK}")"
+          APKSIGNER_VERSION="$("${APKSIGNER}" version | tr -d '\r')"
+          DELTA_PREVIOUS="$((APK_BYTES - PREVIOUS_PUBLIC_APK_BYTES))"
+          PERCENT_PREVIOUS="$(
+            awk -v current="${APK_BYTES}" -v base="${PREVIOUS_PUBLIC_APK_BYTES}"               'BEGIN { printf "%.2f", ((current - base) * 100) / base }'
+          )"
+
+          (
+            cd "${DIST_DIR}"
+            sha256sum "${APK_NAME}" > "${APK_NAME}.sha256"
+          )
+
+          {
+            echo "current_apk_bytes=${APK_BYTES}"
+            echo "previous_public_version=${PREVIOUS_PUBLIC_VERSION}"
+            echo "previous_public_apk_bytes=${PREVIOUS_PUBLIC_APK_BYTES}"
+            echo "delta_from_previous_public_bytes=${DELTA_PREVIOUS}"
+            echo "delta_from_previous_public_percent=${PERCENT_PREVIOUS}"
+            echo "review=Explain material growth by changed files/resources/dependencies before publication."
+          } > "${SIZE_REPORT}"
+
+          {
+            echo "source_sha=${GITHUB_SHA}"
+            echo "unsigned_apk_sha256=${UNSIGNED_APK_SHA256}"
+            echo "version=${VERSION}"
+            echo "version_code=${VERSION_CODE}"
+            echo "package_id=${PACKAGE_ID}"
+            echo "min_sdk=26"
+            echo "target_sdk=36"
+            echo "compile_sdk=36"
+            echo "signing_cert_sha256=${ACTUAL_SIGNING_CERT_SHA256}"
+            echo "apksigner_version=${APKSIGNER_VERSION}"
+            echo "apk_sha256=${APK_SHA256}"
+            echo "apk_bytes=${APK_BYTES}"
+            echo "permissions=$(IFS=,; echo "${ACTUAL_PERMISSIONS[*]}")"
+            echo "app_declared_runtime_dependencies=none"
+            echo "release_runtime_modules=${RUNTIME_MODULES_CSV}"
+            echo "native_code=none"
+            echo "r8_mapping=present"
+            echo "resource_shrinking=enabled"
+            echo "branding_asset=docs/assets/branding/countaway.webp"
+            echo "instrumented_tests=compiled_not_executed"
+          } > "${VERIFICATION_REPORT}"
+
+      - name: Upload release validation evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CountAway-v${{ steps.version.outputs.version }}-validation-${{ github.sha }}
+          path: |
+            release-evidence/
+            dist/*-badging.txt
+            dist/*-permissions.txt
+            dist/*-signing.txt
+            dist/*-verification.txt
+            dist/*-size-comparison.txt
+            dist/*-runtime-dependencies.txt
+            app/build/reports/
+            app/build/test-results/
+            app/build/outputs/apk/androidTest/debug/
+          if-no-files-found: warn
+
+      - name: Upload release candidate
+        if: steps.version.outputs.prepare_release == 'false'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CountAway-v${{ steps.version.outputs.version }}-release-candidate
+          path: dist/
+          if-no-files-found: error
+
+      - name: Upload release bundle
+        if: steps.version.outputs.prepare_release == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CountAway-v${{ steps.version.outputs.version }}-release-bundle
+          path: |
+            dist/CountAway-v${{ steps.version.outputs.version }}.apk
+            dist/CountAway-v${{ steps.version.outputs.version }}.apk.sha256
+          if-no-files-found: error
+
+      - name: Upload Play-readiness bundle
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CountAway-v${{ steps.version.outputs.version }}-play-readiness-${{ steps.version.outputs.source_sha }}
+          path: play-readiness/
+          if-no-files-found: error
+
+      - name: Upload R8 mapping
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CountAway-v${{ steps.version.outputs.version }}-r8-mapping
+          path: app/build/outputs/mapping/release/
+          if-no-files-found: error
+
+  reproducibility-check:
+    name: Rebuild unsigned APK independently
+    needs: build-signed-apk
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout exact candidate source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.build-signed-apk.outputs.source_sha }}
+
+      - name: Set up JDK
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
+
+      - name: Rebuild and compare
+        env:
+          EXPECTED_UNSIGNED_APK_SHA256: ${{ needs.build-signed-apk.outputs.unsigned_apk_sha256 }}
+          SOURCE_SHA: ${{ needs.build-signed-apk.outputs.source_sha }}
+          VERSION: ${{ needs.build-signed-apk.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          test "$(git rev-parse HEAD)" = "${SOURCE_SHA}"
+          ./gradlew clean assembleRelease --stacktrace
+
+          UNSIGNED_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          test -f "${UNSIGNED_APK}"
+          ACTUAL_UNSIGNED_APK_SHA256="$(sha256sum "${UNSIGNED_APK}" | awk '{print $1}')"
+
+          mkdir -p reproducibility-evidence
+          {
+            echo "source_sha=${SOURCE_SHA}"
+            echo "expected_unsigned_apk_sha256=${EXPECTED_UNSIGNED_APK_SHA256}"
+            echo "actual_unsigned_apk_sha256=${ACTUAL_UNSIGNED_APK_SHA256}"
+          } > "reproducibility-evidence/CountAway-v${VERSION}-unsigned-rebuild.txt"
+
+          if [[ "${ACTUAL_UNSIGNED_APK_SHA256}" != "${EXPECTED_UNSIGNED_APK_SHA256}" ]]; then
+            echo "Independent release rebuild does not match the primary unsigned APK" >&2
+            exit 1
+          fi
+
+      - name: Upload reproducibility evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CountAway-v${{ needs.build-signed-apk.outputs.version }}-reproducibility-${{ needs.build-signed-apk.outputs.source_sha }}
+          path: reproducibility-evidence/
+          if-no-files-found: warn
+
+  device-acceptance:
+    name: Android API ${{ matrix.api }} ${{ matrix.job_name }}
+    if: needs.build-signed-apk.outputs.prepare_release == 'false'
+    needs:
+      - build-signed-apk
+      - reproducibility-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - api: 26
+            job_name: candidate acceptance
+            evidence_kind: acceptance
+            non_gating: false
+            platform_api: "26"
+            system_image_api: "26"
+            target: google_apis
+            channel: stable
+            gpu_mode: swiftshader_indirect
+            emulator_build: ""
+            ram_size: 2048M
+            boot_timeout: 300
+          - api: 33
+            job_name: candidate acceptance
+            evidence_kind: acceptance
+            non_gating: false
+            platform_api: "33"
+            system_image_api: "33"
+            target: google_apis
+            channel: stable
+            gpu_mode: swiftshader_indirect
+            emulator_build: ""
+            ram_size: 2048M
+            boot_timeout: 300
+          - api: 36
+            job_name: candidate acceptance
+            evidence_kind: acceptance
+            non_gating: false
+            platform_api: "36"
+            system_image_api: "36"
+            target: google_apis
+            channel: stable
+            gpu_mode: swiftshader_indirect
+            emulator_build: ""
+            ram_size: 2048M
+            boot_timeout: 300
+          - api: 37
+            job_name: emulator diagnostic (non-gating)
+            evidence_kind: emulator-diagnostic
+            non_gating: true
+            platform_api: "37.0"
+            system_image_api: "37.0"
+            target: google_apis_ps16k
+            channel: stable
+            gpu_mode: swangle_indirect
+            emulator_build: "15917651"
+            ram_size: 4096M
+            boot_timeout: 420
+
+    env:
+      API_LEVEL: ${{ matrix.api }}
+      PACKAGE_ID: "com.santiagorodriguez.countaway"
+      VERSION: ${{ needs.build-signed-apk.outputs.version }}
+      VERSION_CODE: ${{ needs.build-signed-apk.outputs.version_code }}
+      SOURCE_SHA: ${{ needs.build-signed-apk.outputs.source_sha }}
+      PREVIOUS_PUBLIC_VERSION: "1.2.9"
+      PREVIOUS_PUBLIC_VERSION_CODE: "18"
+      PREVIOUS_PUBLIC_APK_SHA256: "499648ab5a0f876229851065499351885a8859c0d66a2e342d3f31c824eaad5d"
+      PREVIOUS_PUBLIC_APK_BYTES: "895122"
+
+    steps:
+      - name: Checkout exact candidate source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.build-signed-apk.outputs.source_sha }}
+
+      - name: Set up JDK
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
+
+      - name: Download signed candidate
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: CountAway-v${{ needs.build-signed-apk.outputs.version }}-release-candidate
+          path: candidate
+
+      - name: Download device-specific language test package
+        if: matrix.api == 33
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: CountAway-v${{ needs.build-signed-apk.outputs.version }}-play-readiness-${{ needs.build-signed-apk.outputs.source_sha }}
+          path: bundle-candidate
+
+      - name: Verify candidate identity
+        run: |
+          set -euo pipefail
+
+          test "$(git rev-parse HEAD)" = "${SOURCE_SHA}"
+          APK="candidate/CountAway-v${VERSION}.apk"
+          CHECKSUM="candidate/CountAway-v${VERSION}.apk.sha256"
+          test -s "${APK}"
+          test -s "${CHECKSUM}"
+          (
+            cd candidate
+            sha256sum -c "CountAway-v${VERSION}.apk.sha256"
+          )
+
+      - name: Enable KVM
+        run: |
+          set -euo pipefail
+          test -e /dev/kvm
+          sudo chmod 666 /dev/kvm
+
+      - name: Prepare API acceptance script
+        env:
+          EMULATOR_PLATFORM_API: ${{ matrix.platform_api }}
+          EMULATOR_EVIDENCE_KIND: ${{ matrix.evidence_kind }}
+          EMULATOR_SYSTEM_IMAGE_API: ${{ matrix.system_image_api }}
+          EMULATOR_TARGET: ${{ matrix.target }}
+          EMULATOR_CHANNEL: ${{ matrix.channel }}
+          EMULATOR_GPU_MODE: ${{ matrix.gpu_mode }}
+          EMULATOR_BUILD: ${{ matrix.emulator_build }}
+          EMULATOR_RAM_SIZE: ${{ matrix.ram_size }}
+          EMULATOR_BOOT_TIMEOUT: ${{ matrix.boot_timeout }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p acceptance-evidence
+          {
+            echo "api_level=${API_LEVEL}"
+            echo "evidence_kind=${EMULATOR_EVIDENCE_KIND}"
+            echo "platform_api=${EMULATOR_PLATFORM_API}"
+            echo "system_image_api=${EMULATOR_SYSTEM_IMAGE_API}"
+            echo "target=${EMULATOR_TARGET}"
+            echo "channel=${EMULATOR_CHANNEL}"
+            echo "gpu_mode=${EMULATOR_GPU_MODE}"
+            echo "emulator_build=${EMULATOR_BUILD:-channel-default}"
+            echo "ram_size=${EMULATOR_RAM_SIZE}"
+            echo "boot_timeout_seconds=${EMULATOR_BOOT_TIMEOUT}"
+            echo "emulator_runner_sha=a421e43855164a8197daf9d8d40fe71c6996bb0d"
+          } > "acceptance-evidence/emulator-contract-api-${API_LEVEL}.txt"
+
+          cat > .countaway-acceptance.sh <<'ACCEPTANCE'
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          mkdir -p acceptance-evidence
+
+          cat > "${RUNNER_TEMP}/countaway-ui.py" <<'PYUI'
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+
+          mode, query, xml_path = sys.argv[1:4]
+          root = ET.parse(xml_path).getroot()
+
+          def bounds(node):
+              match = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", node.get("bounds", ""))
+              if match:
+                  x1, y1, x2, y2 = map(int, match.groups())
+                  if x2 > x1 and y2 > y1:
+                      return x1, y1, x2, y2
+              return None
+
+          if mode == "center":
+              for node in root.iter():
+                  if node.get("resource-id") != query or node.get("enabled") != "true":
+                      continue
+                  rect = bounds(node)
+                  if rect:
+                      x1, y1, x2, y2 = rect
+                      print((x1 + x2) // 2, (y1 + y2) // 2)
+                      sys.exit(0)
+              sys.exit(1)
+
+          if mode == "label-center":
+              for node in root.iter():
+                  if node.get("text") != query and node.get("content-desc") != query:
+                      continue
+                  if node.get("enabled") == "false":
+                      continue
+                  rect = bounds(node)
+                  if rect:
+                      x1, y1, x2, y2 = rect
+                      print((x1 + x2) // 2, (y1 + y2) // 2)
+                      sys.exit(0)
+              sys.exit(1)
+
+          if mode == "app-confirm":
+              for node in root.iter():
+                  if (node.get("package") != query
+                          or node.get("resource-id") != "android:id/button1"
+                          or node.get("enabled") != "true"):
+                      continue
+                  rect = bounds(node)
+                  if rect:
+                      x1, y1, x2, y2 = rect
+                      print((x1 + x2) // 2, (y1 + y2) // 2)
+                      sys.exit(0)
+              sys.exit(1)
+
+          if mode == "text":
+              sys.exit(0 if any(node.get("text") == query for node in root.iter()) else 1)
+
+          if mode in ("focused", "field-text", "clear-keys"):
+              node = next((node for node in root.iter() if node.get("resource-id") == query), None)
+              if node is None or node.get("enabled") != "true" or node.get("focused") != "true":
+                  sys.exit(1)
+              if mode == "focused":
+                  sys.exit(0 if bounds(node) else 1)
+              if mode == "field-text":
+                  sys.exit(0 if node.get("text") == sys.argv[4] else 1)
+              # XML may expose the hint of an empty field as text. Extra deletes
+              # are harmless; exact replacement is verified after typing below.
+              text = node.get("text", "")
+              if "\n" in text or "\r" in text or len(text.encode("utf-16-le")) > 512:
+                  sys.exit(1)
+              print("KEYCODE_MOVE_END")
+              for _ in range(len(text.encode("utf-16-le")) // 2):
+                  print("KEYCODE_DEL")
+              sys.exit(0)
+
+          if mode == "scroll":
+              for node in root.iter():
+                  if node.get("package") != query or node.get("scrollable") != "true":
+                      continue
+                  rect = bounds(node)
+                  if rect:
+                      x1, y1, x2, y2 = rect
+                      if y2 - y1 < 100:
+                          continue
+                      x = (x1 + x2) // 2
+                      print(x, y1 + (y2 - y1) * 3 // 4, x, y1 + (y2 - y1) // 4)
+                      sys.exit(0)
+              sys.exit(1)
+
+          raise SystemExit(f"Unsupported UI query mode: {mode}")
+          PYUI
+
+          dump_ui() {
+            local output="$1" attempt remote failure
+            local report="acceptance-evidence/ui-capture-api-${API_LEVEL}.log"
+            local probe="${output}.capture.log"
+            rm -f "${output}"
+            for attempt in {1..2}; do
+              remote="/sdcard/countaway-ui-${API_LEVEL}-${BASHPID}-${RANDOM}-${RANDOM}.xml"
+              if timeout 15s adb shell uiautomator dump "${remote}" > "${probe}" 2>&1; then
+                if timeout 8s adb pull "${remote}" "${output}" >> "${probe}" 2>&1; then
+                  if python3 -c 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])' "${output}" >> "${probe}" 2>&1; then
+                    rm -f "${probe}"
+                    return 0
+                  else
+                    failure="parse:$?"
+                  fi
+                else
+                  failure="pull:$?"
+                fi
+              else
+                failure="dump:$?"
+              fi
+              printf 'ui_capture_failed file=%s attempt=%s stage_exit=%s\n' "${output}" "${attempt}" "${failure}" | tee -a "${report}" >&2
+              tail -n 5 "${probe}" | tee -a "${report}" >&2 || true
+              rm -f "${output}" "${probe}"
+              sleep 1
+            done
+            echo "Could not capture a fresh CountAway UI hierarchy: ${output}" >&2
+            return 1
+          }
+
+          tap_resource() {
+            local short_id="$1"
+            local xml_file="acceptance-evidence/tap-${short_id}-api-${API_LEVEL}.xml"
+            local attempt x y
+            for attempt in {1..10}; do
+              dump_ui "${xml_file}" || return 1
+              local coords=""
+              coords="$(python3 "${RUNNER_TEMP}/countaway-ui.py" center "${PACKAGE_ID}:id/${short_id}" "${xml_file}" 2>/dev/null)" || true
+              if [[ -n "${coords}" ]]; then
+                read -r x y <<< "${coords}"
+                adb shell input tap "${x}" "${y}"
+                return 0
+              fi
+              coords="$(python3 "${RUNNER_TEMP}/countaway-ui.py" scroll "${PACKAGE_ID}" "${xml_file}" 2>/dev/null)" || coords=""
+              if [[ -n "${coords}" ]]; then
+                read -r x y x1 y1 <<< "${coords}"
+                adb shell input swipe "${x}" "${y}" "${x1}" "${y1}" 400
+              fi
+              sleep 1
+            done
+            echo "Could not find CountAway resource: ${short_id}" >&2
+            return 1
+          }
+
+          tap_predecessor_about() {
+            local previous_home="$1" coords x y
+            # Use the enabled About control observed on this emulator before
+            # upgrading; ticking Home content may prevent a live UI dump.
+            coords="$(python3 "${RUNNER_TEMP}/countaway-ui.py" center "${PACKAGE_ID}:id/aboutButton" "${previous_home}")" || {
+              echo "Pre-upgrade Home did not expose the About control" >&2
+              return 1
+            }
+            read -r x y <<< "${coords}"
+            adb shell input tap "${x}" "${y}"
+          }
+
+          replace_fixture_title() {
+            local expected="$1"
+            local xml_file="acceptance-evidence/upgrade-input-api-${API_LEVEL}.xml"
+            local field="${PACKAGE_ID}:id/titleInput"
+            local attempt ready focused
+            local -a keys
+            for attempt in {1..3}; do
+              tap_resource titleInput
+              focused=false
+              for ready in {1..5}; do
+                if dump_ui "${xml_file}" \
+                  && python3 "${RUNNER_TEMP}/countaway-ui.py" focused "${field}" "${xml_file}"; then
+                  focused=true
+                  break
+                fi
+                sleep 1
+              done
+              if [[ "${focused}" != true ]]; then
+                continue
+              fi
+              mapfile -t keys < <(python3 "${RUNNER_TEMP}/countaway-ui.py" clear-keys "${field}" "${xml_file}")
+              test "${#keys[@]}" -gt 0
+              adb shell input keyevent "${keys[@]}"
+              # An empty EditText can report its hint (Trip) as XML text. Do not
+              # require an empty XML value; require the exact typed value instead.
+              adb shell input text "${expected}"
+              for ready in {1..5}; do
+                if dump_ui "${xml_file}" \
+                  && python3 "${RUNNER_TEMP}/countaway-ui.py" field-text "${field}" "${xml_file}" "${expected}"; then
+                  printf 'exact_input_verified=true\nattempt=%s\n' "${attempt}" \
+                    > "acceptance-evidence/upgrade-input-api-${API_LEVEL}.txt"
+                  return 0
+                fi
+                sleep 1
+              done
+            done
+            echo "Could not establish the exact upgrade fixture title before Save" >&2
+            return 1
+          }
+
+          tap_fixture_save() {
+            local xml_file="acceptance-evidence/tap-saveButton-api-${API_LEVEL}.xml"
+            local coords=""
+            local attempt x y x1 y1 x2 y2
+            for attempt in {1..8}; do
+              dump_ui "${xml_file}"
+              coords="$(python3 "${RUNNER_TEMP}/countaway-ui.py" center "${PACKAGE_ID}:id/saveButton" "${xml_file}")" || coords=""
+              if [[ -n "${coords}" ]]; then
+                read -r x y <<< "${coords}"
+                adb shell input tap "${x}" "${y}"
+                return 0
+              fi
+              coords="$(python3 "${RUNNER_TEMP}/countaway-ui.py" scroll "${PACKAGE_ID}" "${xml_file}")" || coords=""
+              if [[ -z "${coords}" ]]; then
+                echo "No visible editor scroll area while locating Save" >&2
+                return 1
+              fi
+              read -r x1 y1 x2 y2 <<< "${coords}"
+              adb shell input swipe "${x1}" "${y1}" "${x2}" "${y2}" 450
+            done
+            echo "Could not find a visible enabled Save button for the upgrade fixture" >&2
+            return 1
+          }
+
+          wait_for_text() {
+            local expected="$1"
+            local xml_file="$2"
+            local attempt
+            for attempt in {1..15}; do
+              dump_ui "${xml_file}" || return 1
+              if python3 "${RUNNER_TEMP}/countaway-ui.py" text "${expected}" "${xml_file}" 2>/dev/null; then
+                return 0
+              fi
+              sleep 1
+            done
+            echo "Expected CountAway text not found: ${expected}" >&2
+            return 1
+          }
+
+          tap_document_file() {
+            local document="$1" xml="acceptance-evidence/picker-import-api-${API_LEVEL}.xml"
+            local confirmed="acceptance-evidence/picker-import-result-api-${API_LEVEL}.xml"
+            local attempt ready coords x y location=""
+            for attempt in {1..20}; do
+              dump_ui "${xml}" || return 1
+              # DocumentsUI can expose file labels underneath its open roots
+              # drawer. Their coordinates are then occluded and cannot select
+              # the document. Close/navigate the drawer *before* looking at files.
+              if python3 "${RUNNER_TEMP}/countaway-ui.py" label-center "Open from" "${xml}" > /dev/null 2>&1; then
+                coords="$(python3 "${RUNNER_TEMP}/countaway-ui.py" label-center "Downloads" "${xml}" 2>/dev/null)" || coords=""
+                if [[ -n "${coords}" ]]; then
+                  read -r x y <<< "${coords}"
+                  adb shell input tap "${x}" "${y}"
+                else
+                  adb shell input keyevent KEYCODE_BACK
+                fi
+                sleep 1
+                continue
+              fi
+              coords="$(python3 "${RUNNER_TEMP}/countaway-ui.py" label-center "${document}" "${xml}" 2>/dev/null)" || coords=""
+              if [[ -n "${coords}" ]]; then
+                read -r x y <<< "${coords}"
+                adb shell input tap "${x}" "${y}"
+                for ready in {1..5}; do
+                  dump_ui "${confirmed}" || return 1
+                  # A tap only succeeds when CountAway, not DocumentsUI, owns
+                  # an enabled import-confirmation dialog.
+                  if python3 "${RUNNER_TEMP}/countaway-ui.py" app-confirm "${PACKAGE_ID}" "${confirmed}" > /dev/null 2>&1; then
+                    return 0
+                  fi
+                  sleep 1
+                done
+                continue
+              fi
+              for location in "Downloads" "Download" "Show roots" "Show navigation drawer"; do
+                coords="$(python3 "${RUNNER_TEMP}/countaway-ui.py" label-center "${location}" "${xml}" 2>/dev/null)" || coords=""
+                if [[ -n "${coords}" ]]; then
+                  read -r x y <<< "${coords}"
+                  adb shell input tap "${x}" "${y}"
+                  break
+                fi
+              done
+              sleep 1
+            done
+            echo "Document picker did not return a CountAway import confirmation for ${document}" >&2
+            return 1
+          }
+
+          tap_document_save() {
+            local xml="acceptance-evidence/picker-export-api-${API_LEVEL}.xml"
+            local attempt coords x y selector=""
+            for attempt in {1..12}; do
+              dump_ui "${xml}"
+              for selector in "Save" "SAVE"; do
+                coords="$(python3 "${RUNNER_TEMP}/countaway-ui.py" label-center "${selector}" "${xml}" 2>/dev/null)" || coords=""
+                if [[ -n "${coords}" ]]; then
+                  read -r x y <<< "${coords}"
+                  adb shell input tap "${x}" "${y}"
+                  return 0
+                fi
+              done
+              coords="$(python3 "${RUNNER_TEMP}/countaway-ui.py" center "com.google.android.documentsui:id/action_menu_save" "${xml}" 2>/dev/null)" || coords=""
+              if [[ -n "${coords}" ]]; then
+                read -r x y <<< "${coords}"
+                adb shell input tap "${x}" "${y}"
+                return 0
+              fi
+              sleep 1
+            done
+            echo "No enabled Save in backup document picker" >&2
+            return 1
+          }
+
+          await_backup_idle() {
+            local xml="acceptance-evidence/backup-idle-api-${API_LEVEL}.xml"
+            local attempt
+            for attempt in {1..25}; do
+              dump_ui "${xml}" || return 1
+              if python3 "${RUNNER_TEMP}/countaway-ui.py" center "${PACKAGE_ID}:id/exportButton" "${xml}" >/dev/null 2>&1; then
+                return 0
+              fi
+              sleep 1
+            done
+            echo "Backup UI did not become ready" >&2
+            return 1
+          }
+
+          export_upgrade_snapshot() {
+            local stage="$1" output="acceptance-evidence/upgrade-$1-data-api-${API_LEVEL}.json"
+            local attempt remote=""
+            # Disposable emulator: delete only a known test-generated document.
+            adb shell rm -f /sdcard/Download/CountAway-backup.json /sdcard/Documents/CountAway-backup.json
+            tap_resource exportButton
+            tap_document_save
+            for attempt in {1..25}; do
+              for remote in /sdcard/Download/CountAway-backup.json /sdcard/Documents/CountAway-backup.json; do
+                if adb shell test -s "${remote}" \
+                  && adb pull "${remote}" "${output}" >/dev/null 2>&1 \
+                  && python3 -m json.tool "${output}" >/dev/null 2>&1; then
+                  await_backup_idle
+                  return 0
+                fi
+              done
+              sleep 1
+            done
+            echo "Could not retrieve public backup export (${stage})" >&2
+            return 1
+          }
+
+          capture_runtime_state() {
+            set +e
+            adb shell dumpsys alarm > "acceptance-evidence/alarm-api-${API_LEVEL}.txt"
+            adb logcat -d > "acceptance-evidence/logcat-api-${API_LEVEL}.txt"
+            adb shell dumpsys package "${PACKAGE_ID}"               > "acceptance-evidence/debug-package-api-${API_LEVEL}.txt"
+            set -e
+          }
+          trap capture_runtime_state EXIT
+
+          adb shell getprop ro.build.version.release             > "acceptance-evidence/android-release-api-${API_LEVEL}.txt"
+          adb shell getprop ro.build.version.sdk             > "acceptance-evidence/android-sdk-api-${API_LEVEL}.txt"
+
+          run_upgrade_case() {
+            local schema="$1" document="CountAway-upgrade-v$1.json"
+            local evidence="acceptance-evidence/schema-$1"
+            mkdir -p "$evidence"
+            echo "Checking public upgrade with schema $schema"
+            adb install "${PREVIOUS_APK}"
+            adb shell am start -W \
+              -n "${PACKAGE_ID}/com.santiagorodriguez.countaway.ui.MainActivity" \
+              > "acceptance-evidence/upgrade-${PREVIOUS_PUBLIC_VERSION}-launch-api-${API_LEVEL}.txt"
+            # Retain the proven public-editor title/save contract. The following
+            # backup import replaces this probe with the selected predecessor dataset.
+            tap_resource addCountdownButton
+            replace_fixture_title "${UPGRADE_PROBE_TITLE}"
+            tap_fixture_save
+            wait_for_text "${UPGRADE_PROBE_TITLE}" \
+              "acceptance-evidence/upgrade-created-api-${API_LEVEL}.xml"
+
+            python3 scripts/upgrade-v124-fixture.py generate "candidate/${document}" --schema "$schema"
+            adb shell mkdir -p /sdcard/Download
+            adb push "candidate/${document}" "/sdcard/Download/${document}"
+            adb shell am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE \
+              -d file:///sdcard/Download/${document} >/dev/null || true
+
+            tap_resource aboutButton
+            tap_resource importButton
+            tap_document_file "${document}"
+            confirm_xml="acceptance-evidence/backup-confirm-api-${API_LEVEL}.xml"
+            confirm_coords=""
+            for attempt in {1..15}; do
+              dump_ui "${confirm_xml}"
+              confirm_coords="$(python3 "${RUNNER_TEMP}/countaway-ui.py" app-confirm "${PACKAGE_ID}" "${confirm_xml}" 2>/dev/null)" || confirm_coords=""
+              if [[ -n "${confirm_coords}" ]]; then break; fi
+              sleep 1
+            done
+            test -n "${confirm_coords}"
+            read -r confirm_x confirm_y <<< "${confirm_coords}"
+            adb shell input tap "${confirm_x}" "${confirm_y}"
+            await_backup_idle
+            export_upgrade_snapshot before
+            python3 scripts/upgrade-v124-fixture.py verify \
+              "acceptance-evidence/upgrade-before-data-api-${API_LEVEL}.json" \
+              "acceptance-evidence/upgrade-before-data-api-${API_LEVEL}.json" \
+              --predecessor "${PREVIOUS_PUBLIC_VERSION}" --schema "$schema"
+
+            adb shell dumpsys package "${PACKAGE_ID}" \
+              > "acceptance-evidence/upgrade-before-package-api-${API_LEVEL}.txt"
+            grep -Fq "versionName=${PREVIOUS_PUBLIC_VERSION}" \
+              "acceptance-evidence/upgrade-before-package-api-${API_LEVEL}.txt"
+            grep -Eq "versionCode=${PREVIOUS_PUBLIC_VERSION_CODE}([[:space:]]|$)" \
+              "acceptance-evidence/upgrade-before-package-api-${API_LEVEL}.txt"
+
+            adb install -r "${CANDIDATE_APK}"
+            # Verify the installed package identity before checking its UI.
+            adb shell dumpsys package "${PACKAGE_ID}" \
+              > "acceptance-evidence/upgrade-installed-package-api-${API_LEVEL}.txt"
+            grep -Fq "versionName=${VERSION}" \
+              "acceptance-evidence/upgrade-installed-package-api-${API_LEVEL}.txt"
+            grep -Eq "versionCode=${VERSION_CODE}([[:space:]]|$)" \
+              "acceptance-evidence/upgrade-installed-package-api-${API_LEVEL}.txt"
+            # Reset only the activity task; preserve all event storage.
+            adb shell am start -W -f 0x10008000 \
+              -n "${PACKAGE_ID}/com.santiagorodriguez.countaway.ui.MainActivity" \
+              > "acceptance-evidence/upgrade-candidate-launch-api-${API_LEVEL}.txt"
+            adb shell dumpsys activity activities \
+              > "acceptance-evidence/upgrade-candidate-task-api-${API_LEVEL}.txt" || true
+            adb exec-out screencap -p \
+              > "acceptance-evidence/upgrade-candidate-screen-api-${API_LEVEL}.png" || true
+            tap_predecessor_about "acceptance-evidence/upgrade-created-api-${API_LEVEL}.xml"
+            wait_for_text "v${VERSION}" "acceptance-evidence/upgrade-about-version-api-${API_LEVEL}.xml"
+            await_backup_idle
+            export_upgrade_snapshot after
+            python3 scripts/upgrade-v124-fixture.py verify \
+              "acceptance-evidence/upgrade-before-data-api-${API_LEVEL}.json" \
+              "acceptance-evidence/upgrade-after-data-api-${API_LEVEL}.json" \
+              --predecessor "${PREVIOUS_PUBLIC_VERSION}" --schema "$schema"
+
+            PID="$(adb shell pidof "${PACKAGE_ID}" | tr -d '\r')"
+            if [[ -z "${PID}" ]]; then
+              adb logcat -d > "acceptance-evidence/upgrade-logcat-api-${API_LEVEL}.txt" || true
+              echo "CountAway did not remain alive after ${PREVIOUS_PUBLIC_VERSION} -> ${VERSION} signed upgrade" >&2
+              exit 1
+            fi
+
+            adb shell dumpsys package "${PACKAGE_ID}" \
+              > "acceptance-evidence/upgrade-after-package-api-${API_LEVEL}.txt"
+            grep -Fq "versionName=${VERSION}" \
+              "acceptance-evidence/upgrade-after-package-api-${API_LEVEL}.txt"
+            grep -Eq "versionCode=${VERSION_CODE}([[:space:]]|$)" \
+              "acceptance-evidence/upgrade-after-package-api-${API_LEVEL}.txt"
+            cp acceptance-evidence/upgrade-* "$evidence/"
+            cp "candidate/${document}" "$evidence/"
+            adb uninstall "${PACKAGE_ID}"
+          }
+
+          if [[ "${API_LEVEL}" == "33" ]]; then
+            PREVIOUS_APK="candidate/CountAway-v${PREVIOUS_PUBLIC_VERSION}.apk"
+            PREVIOUS_APK_URL="https://github.com/santirodriguez/CountAway/releases/download/v${PREVIOUS_PUBLIC_VERSION}/CountAway-v${PREVIOUS_PUBLIC_VERSION}.apk"
+            CANDIDATE_APK="candidate/CountAway-v${VERSION}.apk"
+            UPGRADE_PROBE_TITLE="UpgradeProbe125"
+            # Do not execute the signed upgrade with an unrevised versionCode.
+            [[ "${VERSION_CODE}" =~ ^[0-9]+$ ]] && (( VERSION_CODE > PREVIOUS_PUBLIC_VERSION_CODE )) || {
+              echo "Candidate versionCode must exceed the public predecessor" >&2
+              exit 1
+            }
+            curl --fail --location --silent --show-error --retry 2 \
+              "${PREVIOUS_APK_URL}" \
+              --output "${PREVIOUS_APK}"
+            echo "${PREVIOUS_PUBLIC_APK_SHA256}  ${PREVIOUS_APK}" | sha256sum -c -
+            test "$(stat -c%s "${PREVIOUS_APK}")" = "${PREVIOUS_PUBLIC_APK_BYTES}"
+
+            # Fresh install per schema. Leave the historical schema-8 receipts at their original paths.
+            run_upgrade_case 9
+            run_upgrade_case 8
+          fi
+
+          APK="candidate/CountAway-v${VERSION}.apk"
+          adb install "${APK}"
+          adb shell am start -W             -n "${PACKAGE_ID}/com.santiagorodriguez.countaway.ui.MainActivity"             > "acceptance-evidence/signed-launch-api-${API_LEVEL}.txt"
+          sleep 2
+
+          PID="$(adb shell pidof "${PACKAGE_ID}" | tr -d '\r')"
+          if [[ -z "${PID}" ]]; then
+            adb logcat -d > "acceptance-evidence/signed-launch-logcat-api-${API_LEVEL}.txt" || true
+            echo "Signed candidate process did not remain alive after launch on API ${API_LEVEL}" >&2
+            exit 1
+          fi
+
+          adb shell dumpsys package "${PACKAGE_ID}"             > "acceptance-evidence/signed-package-api-${API_LEVEL}.txt"
+          adb uninstall "${PACKAGE_ID}"
+
+          TEST_STATUS=0
+          ./gradlew connectedDebugAndroidTest --stacktrace || TEST_STATUS=$?
+          # AGP may uninstall after connected tests; rerun only image-producing fixtures
+          # and collect their private output before any uninstall.
+          adb install -r app/build/outputs/apk/debug/app-debug.apk
+          adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          RENDER_STATUS=0
+          adb shell am instrument -w -e class \
+            com.santiagorodriguez.countaway.share.ShareCardLayoutInstrumentedTest,com.santiagorodriguez.countaway.widget.ExpansionLayoutInstrumentedTest,com.santiagorodriguez.countaway.widget.WidgetConfigLifecycleInstrumentedTest \
+            "${PACKAGE_ID}.test/androidx.test.runner.AndroidJUnitRunner" \
+            | tee acceptance-evidence/render-tests.txt || RENDER_STATUS=$?
+          adb exec-out run-as "${PACKAGE_ID}" tar -C files -cf - share-evidence layout-evidence \
+            > "acceptance-evidence/render-images-api-${API_LEVEL}.tar"
+          # Preserve failing renders as evidence without turning a failed suite green.
+          test "${TEST_STATUS}" -eq 0
+          test "${RENDER_STATUS}" -eq 0
+          grep -Eq '^OK \([1-9][0-9]* tests?\)$' acceptance-evidence/render-tests.txt
+          if [[ "${API_LEVEL}" == "33" ]]; then
+            # Disposable emulator: install the EN-only device set, then switch languages offline.
+            adb uninstall "${PACKAGE_ID}" || true
+            mapfile -t BUNDLE_APKS < <(find bundle-candidate/bundle-languages/device-en -name '*.apk' | sort)
+            test "${#BUNDLE_APKS[@]}" -gt 0
+            adb install-multiple "${BUNDLE_APKS[@]}"
+            adb shell svc wifi disable
+            adb shell svc data disable
+            for LANGUAGE in es ca; do
+              adb shell cmd locale set-app-locales "${PACKAGE_ID}" --locales "${LANGUAGE}"
+              adb shell am force-stop "${PACKAGE_ID}"
+              adb shell am start -W -n "${PACKAGE_ID}/com.santiagorodriguez.countaway.ui.MainActivity"
+              adb shell uiautomator dump /sdcard/countaway-locale.xml
+              adb pull /sdcard/countaway-locale.xml "acceptance-evidence/bundle-offline-${LANGUAGE}.xml"
+              adb exec-out screencap -p > "acceptance-evidence/bundle-offline-${LANGUAGE}.png"
+            done
+            python3 - <<'LOCALES'
+          import xml.etree.ElementTree as ET
+          for language, expected in [('es', 'Todavía no hay eventos'), ('ca', 'Encara no hi ha cap esdeveniment')]:
+              root = ET.parse(f'acceptance-evidence/bundle-offline-{language}.xml').getroot()
+              assert any(node.get('text') == expected for node in root.iter()), language
+          LOCALES
+          fi
+          ACCEPTANCE
+
+          chmod +x .countaway-acceptance.sh
+
+      - name: Verify API 36 system image with bounded retries
+        if: matrix.api == 36
+        run: |
+          set -euo pipefail
+          sdkmanager="${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          image_dir="${ANDROID_HOME}/system-images/android-36/google_apis/x86_64"
+          package="system-images;android-36;google_apis;x86_64"
+          test -x "${sdkmanager}"
+          "${sdkmanager}" --licenses < <(yes) > /dev/null
+
+          # sdkmanager can return success after a corrupt ZIP warning; verify actual files.
+          for attempt in 1 2 3; do
+            echo "Installing Android 36 system image (attempt ${attempt}/3)"
+            if "${sdkmanager}" --install "${package}" --channel=0 > /dev/null \
+              && test -s "${image_dir}/system.img" \
+              && test -s "${image_dir}/package.xml"; then
+              echo "Android 36 system image is complete"
+              break
+            fi
+            echo "::warning::Android 36 system image download incomplete (attempt ${attempt}/3)"
+            rm -rf "${image_dir}"
+            if (( attempt < 3 )); then sleep $((attempt * 5)); fi
+          done
+          test -s "${image_dir}/system.img"
+          test -s "${image_dir}/package.xml"
+
+      - name: Run Android API ${{ matrix.api }} ${{ matrix.job_name }}
+        id: emulator
+        continue-on-error: ${{ matrix.non_gating }}
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: ${{ matrix.platform_api }}
+          system-image-api-level: ${{ matrix.system_image_api }}
+          target: ${{ matrix.target }}
+          arch: x86_64
+          profile: pixel_2
+          ram-size: ${{ matrix.ram_size }}
+          disk-size: 4G
+          channel: ${{ matrix.channel }}
+          emulator-build: ${{ matrix.emulator_build }}
+          emulator-options: -no-window -gpu ${{ matrix.gpu_mode }} -no-snapshot -noaudio -no-boot-anim
+          emulator-boot-timeout: ${{ matrix.boot_timeout }}
+          enable-hw-keyboard: true
+          disable-animations: true
+          script: bash .countaway-acceptance.sh
+
+      - name: Record API 37 emulator diagnostic
+        if: ${{ always() && matrix.non_gating }}
+        env:
+          EMULATOR_OUTCOME: ${{ steps.emulator.outcome }}
+        run: |
+          set -euo pipefail
+
+          printf 'emulator_runner_outcome=%s\n' "${EMULATOR_OUTCOME}" \
+            >> "acceptance-evidence/emulator-contract-api-${API_LEVEL}.txt"
+
+          {
+            echo "### Android 17 / API 37 emulator diagnostic"
+            echo
+            echo "- Runner outcome: \`${EMULATOR_OUTCOME}\`"
+            echo "- This hosted-emulator result is non-gating because current Android 17 images can abort in SurfaceFlinger/mapper.ranchu before CountAway starts."
+            echo "- A successful physical Android 17 acceptance run remains mandatory before release readiness."
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+          if [[ "${EMULATOR_OUTCOME}" != "success" ]]; then
+            echo "::warning::API 37 hosted-emulator diagnostic failed before or during acceptance; inspect the job log and retained evidence. Physical Android 17 acceptance remains mandatory."
+          fi
+
+      - name: Upload API ${{ matrix.api }} ${{ matrix.job_name }} evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CountAway-v${{ needs.build-signed-apk.outputs.version }}-api-${{ matrix.api }}-${{ matrix.evidence_kind }}-${{ needs.build-signed-apk.outputs.source_sha }}
+          path: |
+            acceptance-evidence/
+            app/build/reports/androidTests/connected/
+            app/build/outputs/androidTest-results/connected/
+            app/build/outputs/connected_android_test_additional_output/
+          if-no-files-found: warn
+
+  draft-release:
+    name: Prepare draft GitHub Release
+    if: needs.build-signed-apk.outputs.prepare_release == 'true'
+    needs:
+      - build-signed-apk
+      - reproducibility-check
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout exact release commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ needs.build-signed-apk.outputs.source_sha }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Verify release target
+        env:
+          VERSION: ${{ needs.build-signed-apk.outputs.version }}
+          SOURCE_SHA: ${{ needs.build-signed-apk.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+
+          test "$(git rev-parse HEAD)" = "${SOURCE_SHA}"
+          TAG="v${VERSION}"
+
+          case "${GITHUB_EVENT_NAME}" in
+            workflow_dispatch)
+              EXPECTED_RELEASE_BRANCH="release/${VERSION}"
+              if [[ "${GITHUB_REF_TYPE}" != "branch" ]]; then
+                echo "Manual draft release preparation must run from a branch, got: ${GITHUB_REF}" >&2
+                exit 1
+              fi
+              if [[ "${GITHUB_REF_NAME}" != "main" && "${GITHUB_REF_NAME}" != "${EXPECTED_RELEASE_BRANCH}" ]]; then
+                echo "Manual draft release preparation must run from main or ${EXPECTED_RELEASE_BRANCH}, got: ${GITHUB_REF_NAME}" >&2
+                exit 1
+              fi
+
+              git fetch --no-tags origin "+refs/heads/${GITHUB_REF_NAME}:refs/remotes/origin/${GITHUB_REF_NAME}"
+              SELECTED_BRANCH_SHA="$(git rev-parse "refs/remotes/origin/${GITHUB_REF_NAME}")"
+              if [[ "${SOURCE_SHA}" != "${SELECTED_BRANCH_SHA}" || "${SOURCE_SHA}" != "${{ inputs.expected_sha }}" ]]; then
+                echo "Manual draft release must use the current selected-branch head and expected_sha; branch=${SELECTED_BRANCH_SHA}, source=${SOURCE_SHA}, expected=${{ inputs.expected_sha }}" >&2
+                exit 1
+              fi
+
+              if git rev-parse "refs/tags/${TAG}" >/dev/null 2>&1; then
+                TAG_SHA="$(git rev-list -n 1 "refs/tags/${TAG}")"
+                if [[ "${TAG_SHA}" != "${SOURCE_SHA}" ]]; then
+                  echo "${TAG} already points to ${TAG_SHA}, expected ${SOURCE_SHA}" >&2
+                  exit 1
+                fi
+              fi
+              ;;
+            push)
+              if [[ "${GITHUB_REF_TYPE}" != "tag" || "${GITHUB_REF_NAME}" != "${TAG}" ]]; then
+                echo "Expected release tag ${TAG}, got ${GITHUB_REF}" >&2
+                exit 1
+              fi
+
+              git rev-parse "refs/tags/${TAG}" >/dev/null
+              TAG_SHA="$(git rev-list -n 1 "refs/tags/${TAG}")"
+              if [[ "${TAG_SHA}" != "${SOURCE_SHA}" ]]; then
+                echo "${TAG} points to ${TAG_SHA}, expected ${SOURCE_SHA}" >&2
+                exit 1
+              fi
+
+              git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+              EXPECTED_RELEASE_BRANCH="release/${VERSION}"
+              RELEASE_BRANCH_SHA=""
+              if git ls-remote --exit-code --heads origin "refs/heads/${EXPECTED_RELEASE_BRANCH}" >/dev/null 2>&1; then
+                git fetch --no-tags origin "+refs/heads/${EXPECTED_RELEASE_BRANCH}:refs/remotes/origin/${EXPECTED_RELEASE_BRANCH}"
+                RELEASE_BRANCH_SHA="$(git rev-parse "refs/remotes/origin/${EXPECTED_RELEASE_BRANCH}")"
+              fi
+
+              if git merge-base --is-ancestor "${SOURCE_SHA}" "refs/remotes/origin/main"; then
+                :
+              elif [[ -n "${RELEASE_BRANCH_SHA}" && "${SOURCE_SHA}" == "${RELEASE_BRANCH_SHA}" ]]; then
+                :
+              else
+                echo "${TAG} must point to main history or the current ${EXPECTED_RELEASE_BRANCH} head" >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Unsupported draft release event: ${GITHUB_EVENT_NAME}" >&2
+              exit 1
+              ;;
+          esac
+
+      - name: Download release bundle
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: CountAway-v${{ needs.build-signed-apk.outputs.version }}-release-bundle
+          path: release-assets
+
+      - name: Verify release bundle checksum
+        env:
+          VERSION: ${{ needs.build-signed-apk.outputs.version }}
+        run: |
+          set -euo pipefail
+          test -f "release-assets/CountAway-v${VERSION}.apk"
+          test -f "release-assets/CountAway-v${VERSION}.apk.sha256"
+          (
+            cd release-assets
+            sha256sum -c "CountAway-v${VERSION}.apk.sha256"
+          )
+
+      - name: Protect published release assets from mutation
+        id: asset_guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build-signed-apk.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          printf 'skip_release=false\n' >> "${GITHUB_OUTPUT}"
+          TAG="v${VERSION}"
+          RELEASE_JSON="${RUNNER_TEMP}/existing-release.json"
+          RELEASE_ERROR="${RUNNER_TEMP}/existing-release.err"
+
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" > "${RELEASE_JSON}" 2> "${RELEASE_ERROR}"; then
+            if [[ "$(jq -r '.draft' "${RELEASE_JSON}")" == "false" ]]; then
+              for asset in "CountAway-v${VERSION}.apk" "CountAway-v${VERSION}.apk.sha256"; do
+                EXPECTED_DIGEST="sha256:$(sha256sum "release-assets/${asset}" | awk '{print $1}')"
+                ACTUAL_DIGEST="$(
+                  jq -r --arg name "${asset}"                     '.assets[]? | select(.name == $name) | .digest // empty'                     "${RELEASE_JSON}"
+                )"
+                if [[ -z "${ACTUAL_DIGEST}" ]]; then
+                  echo "Published release ${TAG} exists without immutable asset digest for ${asset}" >&2
+                  exit 1
+                fi
+                if [[ "${ACTUAL_DIGEST}" != "${EXPECTED_DIGEST}" ]]; then
+                  echo "Refusing to replace published ${asset}: ${ACTUAL_DIGEST} != ${EXPECTED_DIGEST}" >&2
+                  exit 1
+                fi
+              done
+              echo "Published release already contains the same APK and checksum; no mutation is needed."
+              printf 'skip_release=true\n' >> "${GITHUB_OUTPUT}"
+            fi
+          else
+            if ! grep -Fq "HTTP 404" "${RELEASE_ERROR}"; then
+              cat "${RELEASE_ERROR}" >&2
+              exit 1
+            fi
+          fi
+
+      - name: Create or update draft release
+        if: steps.asset_guard.outputs.skip_release != 'true'
+        uses: softprops/action-gh-release@3d0d9888cb7fd7b750713d6e236d1fcb99157228 # v3.0.2
+        with:
+          tag_name: v${{ needs.build-signed-apk.outputs.version }}
+          target_commitish: ${{ needs.build-signed-apk.outputs.source_sha }}
+          name: CountAway ${{ needs.build-signed-apk.outputs.version }}
+          draft: ${{ github.event_name == 'workflow_dispatch' }}
+          prerelease: false
+          fail_on_unmatched_files: true
+          body_path: docs/releases/${{ needs.build-signed-apk.outputs.version }}.md
+          files: |
+            release-assets/CountAway-v${{ needs.build-signed-apk.outputs.version }}.apk
+            release-assets/CountAway-v${{ needs.build-signed-apk.outputs.version }}.apk.sha256

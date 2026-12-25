@@ -1,0 +1,742 @@
+name: Android CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - 'release/**'
+  workflow_dispatch:
+    inputs:
+      capture_store_screenshots:
+        description: Generate new, original localized Android screenshots for review
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  render-evidence-preflight:
+    name: Render evidence contract (fast)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Verify archive integrity contract
+        run: python3 -B scripts/test-ci-render-evidence.py -v
+
+  time-picker-preflight:
+    name: Native TimePicker API36 (focused)
+    needs: render-evidence-preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Set up JDK
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
+      - name: Build focused instrumentation tests
+        run: |
+          set -euo pipefail
+          test -e /dev/kvm
+          sudo chmod 666 /dev/kvm
+          ./gradlew assembleDebug assembleDebugAndroidTest --stacktrace
+          cat > .native-time-picker-preflight.sh <<'SCRIPT'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          PACKAGE=com.santiagorodriguez.countaway
+          mkdir -p time-picker-evidence
+          adb install -r app/build/outputs/apk/debug/app-debug.apk
+          adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          # Exercise the real 12-hour Android picker on API36.
+          adb shell settings put system time_12_24 12
+          if ! adb shell am instrument -w \
+            -e class 'com.santiagorodriguez.countaway.ui.OptionalTimeEditorInstrumentedTest#changingExistingEveningTimePersistsAfterRecreation,com.santiagorodriguez.countaway.ui.OptionalTimeEditorInstrumentedTest#timeIsOffByDefaultAndPickerSavesOnlyWhenExplicitlyChosen,com.santiagorodriguez.countaway.ui.OptionalTimeEditorInstrumentedTest#midnightAndNoonRemainsConfirmableInNativeTimePicker,com.santiagorodriguez.countaway.ui.OptionalTimeEditorInstrumentedTest#afternoonTimeSurvivesNativePickerAndRecreation,com.santiagorodriguez.countaway.ui.OptionalTimeEditorInstrumentedTest#typedNativeMinuteIsCommittedBeforeSaving' \
+            "$PACKAGE.test/androidx.test.runner.AndroidJUnitRunner" \
+            > time-picker-evidence/instrumentation.txt 2>&1; then
+            cat time-picker-evidence/instrumentation.txt
+            exit 1
+          fi
+          cat time-picker-evidence/instrumentation.txt
+          if ! grep -Eq '^OK \(5 tests\)$' time-picker-evidence/instrumentation.txt || \
+             grep -Eq 'FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed' \
+               time-picker-evidence/instrumentation.txt; then
+            echo 'Native TimePicker preflight failed; full Android contracts not started' >&2
+            exit 1
+          fi
+          SCRIPT
+      - name: Run focused native TimePicker checks (API 36)
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: 36
+          target: google_apis
+          arch: x86_64
+          profile: pixel_2
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          disable-animations: true
+          script: bash .native-time-picker-preflight.sh
+      - name: Upload focused TimePicker evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CountAway-time-picker-api36-${{ github.sha }}
+          path: time-picker-evidence/
+          if-no-files-found: warn
+
+  widget-layout:
+    name: Android contracts (API ${{ matrix.api }})
+    needs: [render-evidence-preflight, time-picker-preflight]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CAPTURE_STORE_SCREENSHOTS: ${{ github.event_name == 'workflow_dispatch' && inputs.capture_store_screenshots && 'true' || 'false' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [26, 36]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: ${{ matrix.api == 36 && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/') && '0' || '1' }}
+      - name: Enable screenshots for release capture changes
+        if: matrix.api == 36 && github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/')
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -eu
+          base="$BEFORE_SHA"
+          if ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            base=$(git hash-object -w -t tree /dev/null)
+          fi
+          changed=$(git diff --name-only "$base" HEAD -- .github/workflows/android.yml \
+            app/src/androidTest/java/com/santiagorodriguez/countaway/ui/ReleaseScreenshotReviewInstrumentedTest.kt \
+            app/src/androidTest/java/com/santiagorodriguez/countaway/widget/WidgetUpgradeInstrumentedTest.kt)
+          if [ -n "$changed" ]; then
+            echo "CAPTURE_STORE_SCREENSHOTS=true" >> "$GITHUB_ENV"
+          fi
+      - name: Set up JDK
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
+      - name: Build instrumentation tests
+        run: ./gradlew assembleDebug assembleDebugAndroidTest --stacktrace
+      - name: Build the published widget-upgrade predecessor
+        if: github.ref == 'refs/heads/release/1.3.0'
+        run: |
+          set -euo pipefail
+          baseline=b7767e8449f0dbc8598b59f850d60ca5a780c8f5
+          git fetch --no-tags origin "$baseline"
+          git worktree add --detach "$RUNNER_TEMP/countaway-predecessor" "$baseline"
+          test "$(git -C "$RUNNER_TEMP/countaway-predecessor" rev-parse HEAD)" = "$baseline"
+          test_path=app/src/androidTest/java/com/santiagorodriguez/countaway/widget/WidgetUpgradeInstrumentedTest.kt
+          cp "$test_path" "$RUNNER_TEMP/countaway-predecessor/$test_path"
+          cd "$RUNNER_TEMP/countaway-predecessor"
+          ./gradlew assembleDebug assembleDebugAndroidTest --stacktrace
+      - name: Prepare rendered and behavioral regression checks
+        run: |
+          set -euo pipefail
+          test -e /dev/kvm
+          sudo chmod 666 /dev/kvm
+          mkdir -p layout-evidence
+          git rev-parse HEAD > layout-evidence/source-sha.txt
+          cat > .widget-layout-check.sh <<'SCRIPT'
+          set -euo pipefail
+          PACKAGE=com.santiagorodriguez.countaway
+          predecessor="$RUNNER_TEMP/countaway-predecessor"
+          if [[ -d "$predecessor" ]]; then
+            mkdir -p layout-evidence/widget-upgrade
+            git -C "$predecessor" rev-parse HEAD > layout-evidence/widget-upgrade/predecessor-sha.txt
+            adb install -r "$predecessor/app/build/outputs/apk/debug/app-debug.apk"
+            adb install -r "$predecessor/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk"
+            check_widget_upgrade() {
+              local stage="$1" expected_code="$2"
+              local receipt="layout-evidence/widget-upgrade/$stage.txt"
+              adb shell dumpsys package "$PACKAGE" > "layout-evidence/widget-upgrade/$stage-package.txt" || return
+              grep -Eq "versionCode=$expected_code([[:space:]]|$)" "layout-evidence/widget-upgrade/$stage-package.txt" || return
+              adb shell am instrument -w \
+                -e class com.santiagorodriguez.countaway.widget.WidgetUpgradeInstrumentedTest \
+                -e widgetUpgradeStage "$stage" \
+                "$PACKAGE.test/androidx.test.runner.AndroidJUnitRunner" | tee "$receipt" || return
+              grep -Eq '^OK \(1 test\)' "$receipt" || return
+              ! grep -Eq 'FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed' "$receipt"
+            }
+            check_widget_upgrade before 18
+            adb exec-out run-as "$PACKAGE" tar -C files -cf - widget-upgrade/before \
+              > layout-evidence/widget-upgrade/before.tar
+          fi
+          adb install -r app/build/outputs/apk/debug/app-debug.apk
+          adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          if [[ -d "$predecessor" ]]; then
+            # On API 36, starting instrumentation can kill the target process
+            # while its asynchronous package-replacement receiver still runs.
+            if [[ "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" == 36 ]]; then
+              receipt=layout-evidence/widget-upgrade/package-replacement-broadcasts.txt
+              # A busy emulator can exceed the first deadline. Require a successful
+              # idle barrier before starting the upgrade check, even on retry.
+              timeout 60s adb shell am wait-for-broadcast-idle > "$receipt" 2>&1 || {
+                status=$?
+                if [[ "$status" != 124 ]]; then exit "$status"; fi
+                echo "Broadcast idle timed out, retrying once" | tee -a "$receipt"
+                timeout 60s adb shell am wait-for-broadcast-idle >> "$receipt" 2>&1
+              }
+            fi
+            if ! check_widget_upgrade after 19; then
+              adb logcat -d > layout-evidence/widget-upgrade/after-logcat.txt || true
+              adb shell dumpsys activity broadcasts > layout-evidence/widget-upgrade/after-broadcasts.txt || true
+              exit 1
+            fi
+            adb exec-out run-as "$PACKAGE" tar -C files -cf - widget-upgrade/after \
+              > layout-evidence/widget-upgrade/after.tar
+            for stage in before after; do
+              tar -tf "layout-evidence/widget-upgrade/$stage.tar" \
+                > "layout-evidence/widget-upgrade/$stage-manifest.txt"
+              test "$(grep -c '\.png$' "layout-evidence/widget-upgrade/$stage-manifest.txt")" = 6
+            done
+          fi
+          # Fail fast on the real system SAF-picker contract before the long suite.
+          if [ "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = "36" ]; then
+            adb shell am instrument -w \
+              -e class 'com.santiagorodriguez.countaway.ui.AutoBackupSafPickerInstrumentedTest' \
+              "$PACKAGE.test/androidx.test.runner.AndroidJUnitRunner" \
+              > layout-evidence/saf-picker-preflight.txt 2>&1
+            # All three real DocumentsUI scenarios must pass, including rejected-folder cleanup.
+            if ! grep -Eq '^OK \(3 tests\)$' layout-evidence/saf-picker-preflight.txt || \
+               grep -Eq 'FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed' \
+                 layout-evidence/saf-picker-preflight.txt; then
+              echo 'Isolated system SAF-picker contract failed; skipping the long API36 suite'
+              tail -n 110 layout-evidence/saf-picker-preflight.txt
+              adb logcat -d -b main -b crash | grep -A 20 -E 'FATAL EXCEPTION|CountAwaySAF' | tail -n 90 || true
+              exit 1
+            fi
+          fi
+          # Validate Android evidence streams before publishing the artifact.
+          collect() {
+            local test_status="$1"
+            trap - EXIT
+            if (( test_status != 0 )) && [[ -s layout-evidence/reinstall-restore.txt ]]; then
+              echo "Reinstall recovery failure receipt:"
+              tail -n 100 layout-evidence/reinstall-restore.txt
+            fi
+            adb logcat -d > layout-evidence/logcat.txt || true
+            local capture_ok=0
+            local capture_source=live_device_after_tests
+            local pending=layout-evidence/renders.pending.tar
+            local manifest=layout-evidence/render-manifest.txt
+            if [[ "${CAPTURE_STORE_SCREENSHOTS:-false}" != "true" &&
+                  -s layout-evidence/behavior-renders.tar ]]; then
+              # API36 retained the original rendered evidence on the runner
+              # before the reboot / pm clear / uninstall-reinstall tests. Once
+              # those tests run, the original in-app directory no longer exists.
+              capture_source=preserved_before_reset
+              cp layout-evidence/behavior-renders.tar "$pending"
+              if python3 -B scripts/verify-ci-render-evidence.py "$pending" "$manifest"; then
+                mv "$pending" layout-evidence/renders.tar
+                capture_ok=1
+              fi
+            else
+              # API26 and explicit new screenshot-capture runs still collect
+              # from their current, unreset app state.
+              local attempt=1
+              while (( attempt <= 3 )); do
+                rm -f "$pending"
+                local archive_paths=(layout-evidence)
+                if adb shell run-as "$PACKAGE" test -d files/share-evidence > /dev/null 2>&1; then
+                  archive_paths+=(share-evidence)
+                fi
+                if adb exec-out run-as "$PACKAGE" tar -C files -cf - "${archive_paths[@]}" > "$pending" &&
+                   python3 -B scripts/verify-ci-render-evidence.py "$pending" "$manifest"; then
+                  mv "$pending" layout-evidence/renders.tar
+                  capture_ok=1
+                  break
+                fi
+                echo "Render transfer attempt $attempt failed or returned invalid evidence" >&2
+                attempt=$((attempt + 1))
+                sleep 2
+              done
+            fi
+            if (( capture_ok == 0 )); then
+              printf 'render_capture=failed\nsource=%s\n' "$capture_source" \
+                > layout-evidence/render-capture.txt
+              echo "No valid Android render evidence from $capture_source" >&2
+              exit 1
+            fi
+            printf 'render_capture=verified\nsource=%s\ntar_entries=%s\n' \
+              "$capture_source" "$(wc -l < "$manifest")" > layout-evidence/render-capture.txt
+            if [[ -s layout-evidence/localized-review-capture.txt ]]; then
+              # Validate all three language sets from the same original Android
+              # screenshot stream; never edit or synthesize the PNG pixels.
+              VERSION="$(awk -F'"' '/^[[:space:]]*versionName/ {print $2}' app/build.gradle.kts)"
+              python3 scripts/assemble-localized-screenshots.py \
+                --renders layout-evidence/renders.tar \
+                --source-sha "$GITHUB_SHA" \
+                --version "$VERSION" \
+                --output-dir layout-evidence/localized-bundle
+            fi
+            exit "$test_status"
+          }
+          trap 'collect "$?"' EXIT
+          # Run behavior checks without screenshot setup mutating app/launcher state.
+          echo 'scope=behavior_suite_excludes_store_capture' > layout-evidence/test-classes.txt
+          adb shell am instrument -w \
+            -e notAnnotation com.santiagorodriguez.countaway.ui.IsolatedStoreScreenshot \
+            -e notClass com.santiagorodriguez.countaway.ui.AutoBackupSafPickerInstrumentedTest \
+            "$PACKAGE.test/androidx.test.runner.AndroidJUnitRunner" | tee layout-evidence/instrumentation.txt
+          grep -Eq '^OK \([1-9][0-9]* tests?\)' layout-evidence/instrumentation.txt
+          ! grep -Eq 'FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed' layout-evidence/instrumentation.txt
+          if [ "$(adb shell getprop ro.build.version.sdk | tr -d '\r')" = "36" ]; then
+            # Preserve behavioral render evidence before clearing app data.
+            adb exec-out run-as "$PACKAGE" tar -C files -cf - layout-evidence share-evidence \
+              > layout-evidence/behavior-renders.tar
+            # Verify and preserve the original in-app render stream before
+            # wiping the app's data for reboot and reinstall recovery tests.
+            python3 -B scripts/verify-ci-render-evidence.py \
+              layout-evidence/behavior-renders.tar \
+              layout-evidence/behavior-render-manifest.txt
+            # Check persisted backup state across an actual emulator reboot.
+            adb shell am force-stop "$PACKAGE" || true
+            adb shell pm clear "$PACKAGE" > layout-evidence/reboot-prep-clear.txt
+            adb shell am instrument -w \
+              -e class 'com.santiagorodriguez.countaway.backup.AutoBackupRebootInstrumentedTest#preparePublicCopyAndPersistedJobsBeforeReboot' \
+              -e countawayRebootStage prepare \
+              "$PACKAGE.test/androidx.test.runner.AndroidJUnitRunner" \
+              > layout-evidence/reboot-prepare.txt 2>&1
+            if ! grep -Eq '^OK \(1 test\)' layout-evidence/reboot-prepare.txt; then
+              cat layout-evidence/reboot-prepare.txt
+              exit 1
+            fi
+            # The user normally opens CountAway to enable backups. Opening the
+            # actual launcher Activity also clears Android's stopped-package state
+            # left by pm clear / instrumentation-only CI setup. Do not skip the
+            # independent persisted-job assertion after the subsequent reboot.
+            adb shell dumpsys package "$PACKAGE" > layout-evidence/reboot-package-before-launch.txt
+            adb shell am start -W -n "$PACKAGE/.ui.MainActivity" > layout-evidence/reboot-app-launch.txt
+            adb shell dumpsys package "$PACKAGE" > layout-evidence/reboot-package-before.txt
+            adb shell dumpsys jobscheduler > layout-evidence/reboot-jobs-before.txt
+            # JobScheduler flushes persisted jobs asynchronously. Allow its disk
+            # write to settle before the emulator performs an immediate reboot.
+            sleep 5
+            adb shell sync
+            adb reboot
+            adb wait-for-device
+            boot_ready=0
+            for retry in $(seq 1 90); do
+              if [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = "1" ]; then
+                boot_ready=1
+                break
+              fi
+              sleep 2
+            done
+            if (( boot_ready == 0 )); then
+              echo 'Android emulator did not complete reboot' >&2
+              exit 1
+            fi
+            adb shell input keyevent 82 || true
+            adb shell dumpsys package "$PACKAGE" > layout-evidence/reboot-package-after.txt
+            adb shell dumpsys jobscheduler > layout-evidence/reboot-jobs-after.txt
+            adb shell am instrument -w \
+              -e class 'com.santiagorodriguez.countaway.backup.AutoBackupRebootInstrumentedTest#restoredStateAndAnotherVerifiedCopyAfterReboot' \
+              -e countawayRebootStage verify \
+              "$PACKAGE.test/androidx.test.runner.AndroidJUnitRunner" \
+              > layout-evidence/reboot-verify.txt 2>&1
+            if ! grep -Eq '^OK \(1 test\)' layout-evidence/reboot-verify.txt; then
+              cat layout-evidence/reboot-verify.txt
+              exit 1
+            fi
+            printf 'real_emulator_reboot_backup_recovery=verified\n' \
+              > layout-evidence/reboot-recovery-status.txt
+            # Source-bound end-to-end public backup recovery across a real reinstall.
+            adb shell am force-stop "$PACKAGE" || true
+            adb shell pm clear "$PACKAGE" > layout-evidence/reinstall-prep-clear.txt
+            adb shell am instrument -w \
+              -e class 'com.santiagorodriguez.countaway.ui.AutoBackupReinstallInstrumentedTest#prepareVerifiedPublicBackupBeforeUninstall' \
+              -e countawayReinstallStage prepare \
+              "$PACKAGE.test/androidx.test.runner.AndroidJUnitRunner" \
+              > layout-evidence/reinstall-prepare.txt 2>&1
+            if ! grep -Eq '^OK \(1 test\)' layout-evidence/reinstall-prepare.txt; then
+              cat layout-evidence/reinstall-prepare.txt
+              exit 1
+            fi
+            adb logcat -d -s CountAwayReinstall:I > layout-evidence/reinstall-prepare-logcat.txt
+            backup_name="$(sed -n -E 's/^.*PREPARE_VERIFIED name=(CountAway-[0-9]{8}-[0-9]{6}-[0-9a-f]{8}\.json).*$/\1/p' layout-evidence/reinstall-prepare-logcat.txt | tail -n 1)"
+            if [[ -z "$backup_name" ]]; then
+              echo "Verified backup filename was not captured from preparation" >&2
+              cat layout-evidence/reinstall-prepare.txt >&2
+              exit 1
+            fi
+            adb shell am force-stop "$PACKAGE" || true
+            adb uninstall "$PACKAGE" > layout-evidence/reinstall-uninstall.txt
+            adb install -r app/build/outputs/apk/debug/app-debug.apk > layout-evidence/reinstall-install.txt
+            adb install -r app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk \
+              >> layout-evidence/reinstall-install.txt
+            adb shell am instrument -w \
+              -e class 'com.santiagorodriguez.countaway.ui.AutoBackupReinstallInstrumentedTest#restorePublicBackupThroughSystemPickerAfterReinstall' \
+              -e countawayReinstallStage restore \
+              -e countawayExpectedBackupName "$backup_name" \
+              "$PACKAGE.test/androidx.test.runner.AndroidJUnitRunner" \
+              > layout-evidence/reinstall-restore.txt 2>&1
+            if ! grep -Eq '^OK \(1 test\)' layout-evidence/reinstall-restore.txt; then
+              cat layout-evidence/reinstall-restore.txt
+              exit 1
+            fi
+            printf 'uninstall_reinstall_manual_import=verified\n' \
+              > layout-evidence/reinstall-recovery-status.txt
+            # Approved canonical screenshots are checked byte-for-byte and for
+            # store format in the build job. Re-capturing launcher widgets is a
+            # separate opt-in review step, not a requirement for routine CI.
+            if [[ "${CAPTURE_STORE_SCREENSHOTS:-false}" == "true" ]]; then
+              # Generate all supported store languages in one exact-source run.
+              # Preserve prior locale artifacts: clear app data just once.
+              adb shell am force-stop "$PACKAGE" || true
+              adb shell pm clear "$PACKAGE" > layout-evidence/store-capture-data-reset.txt
+              capture_failed=0
+              locale_list="$(python3 scripts/verify-localizations.py --print-fdroid-locales)"
+              test -n "$locale_list"
+              mapfile -t screenshot_locales <<< "$locale_list"
+              for screenshot_locale in "${screenshot_locales[@]}"; do
+                set +e
+                adb shell am instrument -w \
+                  -e class 'com.santiagorodriguez.countaway.ui.ReleaseScreenshotReviewInstrumentedTest#captureSixCandidateViewsForHumanReview' \
+                  -e countawayScreenshotReview true \
+                  -e countawayScreenshotLocale "$screenshot_locale" \
+                  "$PACKAGE.test/androidx.test.runner.AndroidJUnitRunner" \
+                  > "layout-evidence/screenshots-$screenshot_locale-instrumentation.txt" 2>&1
+                screenshot_exit=$?
+                set -e
+                if [ "$screenshot_exit" -eq 0 ] &&
+                   grep -Eq '^OK \(1 test\)' "layout-evidence/screenshots-$screenshot_locale-instrumentation.txt" &&
+                   ! grep -Eq 'FAILURES!!!|INSTRUMENTATION_FAILED|Process crashed' \
+                     "layout-evidence/screenshots-$screenshot_locale-instrumentation.txt"; then
+                  printf 'locale=%s store_capture=passed\n' "$screenshot_locale" \
+                    >> layout-evidence/store-capture-status.txt
+                else
+                  capture_failed=1
+                  printf 'locale=%s store_capture=failed instrument_exit=%s\n' \
+                    "$screenshot_locale" "$screenshot_exit" >> layout-evidence/store-capture-status.txt
+                fi
+  
+                # The instrumentation command can succeed even if no widget was bound.
+                # Retry a timeout or a launcher grid reset once after confirmed cleanup.
+                launcher_captured=0
+                for attempt in 1 2; do
+                  receipt="layout-evidence/launcher-$screenshot_locale-attempt-$attempt.txt"
+                  instrumentation_log="layout-evidence/launcher-$screenshot_locale-attempt-$attempt-instrumentation.txt"
+                  if adb shell am instrument -w \
+                    -e class 'com.santiagorodriguez.countaway.ui.ReleaseScreenshotReviewInstrumentedTest#attemptRealLauncherWidgetCaptureForHumanReview' \
+                    -e countawayLauncherReview true \
+                    -e countawayScreenshotLocale "$screenshot_locale" \
+                    "$PACKAGE.test/androidx.test.runner.AndroidJUnitRunner" > "$instrumentation_log" 2>&1 &&
+                    grep -Eq '^OK \(1 test\)' "$instrumentation_log" &&
+                    adb exec-out run-as "$PACKAGE" cat \
+                      "files/layout-evidence/release-review/$screenshot_locale/LAUNCHER_CAPTURE.txt" > "$receipt"; then
+                    if grep -Fxq 'status=CAPTURED_REVIEW_ONLY; native_pin_and_widget_config=true' "$receipt"; then
+                      launcher_captured=1
+                      break
+                    fi
+                    if grep -Eq '^(pin_bound_timeout_|launcher_lost_bound_ids=)' "$receipt" && grep -Fxq 'launcher_cleanup=Success' "$receipt"; then
+                      continue
+                    fi
+                  fi
+                  break
+                done
+                printf 'locale=%s launcher_capture=%s attempt=%s\n' "$screenshot_locale" "$launcher_captured" "$attempt" \
+                  >> layout-evidence/launcher-probe-status.txt
+                if [ "$launcher_captured" -ne 1 ]; then
+                  capture_failed=1
+                fi
+              done
+              # The EXIT collector verifies every locale and all six original roles.
+              if [ "$capture_failed" -eq 0 ]; then
+                printf 'source=localized_native_capture\nlocales=%s\n' "$(IFS=,; echo "${screenshot_locales[*]}")" \
+                  > layout-evidence/localized-review-capture.txt
+              else
+                echo 'Localized native screenshot batch failed; inspect source-bound artifacts' >&2
+                exit 1
+              fi
+            else
+              printf 'localized_screenshot_capture=skipped; canonical_assets_checked_by_build\n' \
+                > layout-evidence/localized-screenshot-status.txt
+            fi
+          fi
+          SCRIPT
+      - name: Render and verify Android contracts
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        with:
+          api-level: ${{ matrix.api }}
+          target: google_apis
+          arch: x86_64
+          profile: pixel_2
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          disable-animations: true
+          script: bash .widget-layout-check.sh
+      - name: Upload layout evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CountAway-widget-layout-api-${{ matrix.api }}-${{ github.sha }}
+          path: layout-evidence/
+          if-no-files-found: warn
+
+  preview-apk:
+    name: Side-by-side test APK
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Set up JDK
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
+
+      - name: Build and verify isolated preview
+        run: |
+          set -euo pipefail
+          ./gradlew -PcountAwayPreview=true :app:assemblePreview --stacktrace
+          tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          mkdir -p preview
+          apk="preview/CountAway-Preview-${GITHUB_SHA:0:7}.apk"
+          cp app/build/outputs/apk/preview/app-preview.apk "$apk"
+          "$tools/apksigner" verify --verbose --print-certs "$apk" > preview/signature.txt
+          "$tools/aapt2" dump badging "$apk" > preview/badging.txt
+          grep -Fq "package: name='com.santiagorodriguez.countaway.preview'" preview/badging.txt
+          grep -Fq "application-label:'CountAway Preview'" preview/badging.txt
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "$GITHUB_SHA" > preview/source-sha.txt
+          (cd preview && sha256sum *.apk > SHA256SUMS)
+      - name: Upload isolated preview
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CountAway-preview-${{ github.sha }}
+          path: preview/
+          retention-days: 7
+          if-no-files-found: error
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      BUNDLETOOL_VERSION: "1.18.3"
+      BUNDLETOOL_SHA256: "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29"
+      PACKAGE_ID: "com.santiagorodriguez.countaway"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Set up JDK
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
+
+      - name: Record source identity
+        run: |
+          set -euo pipefail
+          mkdir -p ci-evidence
+          {
+            echo "checked_out_sha=$(git rev-parse HEAD)"
+            echo "github_sha=${GITHUB_SHA}"
+            echo "github_ref=${GITHUB_REF}"
+            echo "event_name=${GITHUB_EVENT_NAME}"
+            echo "pr_head_sha=${{ github.event.pull_request.head.sha || '' }}"
+            echo "instrumented_tests=compiled_not_executed_in_this_job"
+          } > ci-evidence/source.txt
+
+      - name: Test release script safety and formatter contracts
+        run: |
+          set -euo pipefail
+          bash -n scripts/sign-play-bundle.sh
+          python3 -B scripts/test-release-scripts.py -v 2>&1 | tee ci-evidence/release-scripts-tests.txt
+
+      - name: Check upgrade fixture driver
+        run: |
+          set -euo pipefail
+          python3 scripts/test-upgrade-fixture.py -v 2>&1 | tee ci-evidence/upgrade-fixture-tests.txt
+          python3 scripts/test-upgrade-v124-fixture.py -v 2>&1 | tee -a ci-evidence/upgrade-fixture-tests.txt
+
+      - name: Validate localization sources
+        run: |
+          set -euo pipefail
+          python3 scripts/verify-localizations.py 2>&1 | tee ci-evidence/localization-validation.txt
+
+      - name: Self-test Play screenshot staging and release provenance
+        run: |
+          python3 scripts/test-play-screenshot-staging.py
+          python3 scripts/test-release-screenshots.py
+          python3 scripts/test-readme-screenshots.py
+          python3 scripts/verify-readme-screenshots.py
+
+      - name: Prepare and validate reusable Play assets
+        run: |
+          set -euo pipefail
+          python3 scripts/prepare-play-assets.py --output-dir ci-evidence/play-assets --include-phone-screenshots
+          python3 scripts/verify-play-assets.py icon ci-evidence/play-assets/icon.png
+          python3 scripts/verify-play-assets.py feature ci-evidence/play-assets/featureGraphic.png
+          python3 scripts/verify-play-assets.py screenshot ci-evidence/play-assets/phoneScreenshots/*.png
+          (cd ci-evidence/play-assets && sha256sum -c phoneScreenshots.sha256)
+
+      - name: Validate
+        run: ./gradlew test lint assembleDebug assembleDebugAndroidTest assembleRelease bundleRelease --stacktrace
+
+      - name: Validate Play-readiness bundle
+        run: |
+          set -euo pipefail
+
+          AAB="app/build/outputs/bundle/release/app-release.aab"
+          BUNDLETOOL_JAR="${RUNNER_TEMP}/bundletool-all-${BUNDLETOOL_VERSION}.jar"
+          VERSION="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts)"
+          VERSION_CODE="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' app/build.gradle.kts)"
+          test -s "${AAB}"
+          unzip -Z1 "${AAB}" > "${RUNNER_TEMP}/countaway-aab-files.txt"
+          grep -Fxq "BundleConfig.pb" "${RUNNER_TEMP}/countaway-aab-files.txt"
+          grep -Fxq "base/manifest/AndroidManifest.xml" "${RUNNER_TEMP}/countaway-aab-files.txt"
+          grep -Eq '^base/dex/classes([0-9]*)?\.dex$' "${RUNNER_TEMP}/countaway-aab-files.txt"
+
+          if ! curl --fail --location --silent --show-error --retry 2 \
+            "https://github.com/google/bundletool/releases/download/${BUNDLETOOL_VERSION}/bundletool-all-${BUNDLETOOL_VERSION}.jar" \
+            --output "${BUNDLETOOL_JAR}"; then
+            # Same official GitHub release asset, addressed through the REST API.
+            # Never bypass the pinned SHA-256 verification on either path.
+            rm -f "${BUNDLETOOL_JAR}"
+            curl --fail --location --silent --show-error --retry 2 \
+              --header "Accept: application/octet-stream" \
+              --header "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/google/bundletool/releases/assets/329035725" \
+              --output "${BUNDLETOOL_JAR}"
+          fi
+          echo "${BUNDLETOOL_SHA256}  ${BUNDLETOOL_JAR}" | sha256sum --check -
+          java -jar "${BUNDLETOOL_JAR}" validate --bundle="${AAB}"
+          bash scripts/verify-bundle-languages.sh "${AAB}" "${BUNDLETOOL_JAR}" "ci-evidence/bundle-languages"
+
+          ACTUAL_PACKAGE_ID="$(
+            java -jar "${BUNDLETOOL_JAR}" dump manifest --bundle="${AAB}" --module=base --xpath=/manifest/@package | tr -d '\r\n'
+          )"
+          ACTUAL_VERSION_NAME="$(
+            java -jar "${BUNDLETOOL_JAR}" dump manifest --bundle="${AAB}" --module=base --xpath=/manifest/@android:versionName | tr -d '\r\n'
+          )"
+          ACTUAL_VERSION_CODE="$(
+            java -jar "${BUNDLETOOL_JAR}" dump manifest --bundle="${AAB}" --module=base --xpath=/manifest/@android:versionCode | tr -d '\r\n'
+          )"
+
+          [[ "${ACTUAL_PACKAGE_ID}" == "${PACKAGE_ID}" ]] || {
+            echo "AAB package mismatch: ${ACTUAL_PACKAGE_ID} != ${PACKAGE_ID}" >&2
+            exit 1
+          }
+          [[ "${ACTUAL_VERSION_NAME}" == "${VERSION}" ]] || {
+            echo "AAB versionName mismatch: ${ACTUAL_VERSION_NAME} != ${VERSION}" >&2
+            exit 1
+          }
+          [[ "${ACTUAL_VERSION_CODE}" == "${VERSION_CODE}" ]] || {
+            echo "AAB versionCode mismatch: ${ACTUAL_VERSION_CODE} != ${VERSION_CODE}" >&2
+            exit 1
+          }
+
+          {
+            echo "source_sha=${GITHUB_SHA}"
+            echo "application_id=${ACTUAL_PACKAGE_ID}"
+            echo "version=${ACTUAL_VERSION_NAME}"
+            echo "version_code=${ACTUAL_VERSION_CODE}"
+            echo "bundletool_version=${BUNDLETOOL_VERSION}"
+            echo "bundletool_sha256=${BUNDLETOOL_SHA256}"
+            echo "aab_sha256=$(sha256sum "${AAB}" | awk '{print $1}')"
+            echo "aab_bytes=$(stat -c%s "${AAB}")"
+            echo "purpose=play-readiness-validation"
+            echo "public_release_asset=false"
+            echo "play_upload_signing=deferred"
+          } > ci-evidence/play-readiness.txt
+
+      - name: Self-test Play AAB upload signing helper
+        run: |
+          set -euo pipefail
+
+          AAB="app/build/outputs/bundle/release/app-release.aab"
+          BUNDLETOOL_JAR="${RUNNER_TEMP}/bundletool-all-${BUNDLETOOL_VERSION}.jar"
+          TEST_DIR="${RUNNER_TEMP}/play-upload-signing-self-test"
+          TEST_KEYSTORE="${TEST_DIR}/upload-test.p12"
+          TEST_CERT="${TEST_DIR}/upload-test.pem"
+          WRONG_KEYSTORE="${TEST_DIR}/wrong-test.p12"
+          WRONG_CERT="${TEST_DIR}/wrong-test.pem"
+          SIGNED_AAB="${TEST_DIR}/signed.aab"
+          RECEIPT="ci-evidence/play-upload-signing-self-test.txt"
+          VERSION="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts)"
+          VERSION_CODE="$(sed -nE 's/^[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' app/build.gradle.kts)"
+
+          mkdir -p "${TEST_DIR}"
+          keytool -genkeypair -noprompt \
+            -keystore "${TEST_KEYSTORE}" -storetype PKCS12 \
+            -storepass countaway-ci-test -keypass countaway-ci-test \
+            -alias upload-test -keyalg RSA -keysize 2048 -validity 2 \
+            -dname "CN=CountAway CI Upload Test"
+          keytool -exportcert -rfc \
+            -keystore "${TEST_KEYSTORE}" -storepass countaway-ci-test \
+            -alias upload-test -file "${TEST_CERT}"
+
+          keytool -genkeypair -noprompt \
+            -keystore "${WRONG_KEYSTORE}" -storetype PKCS12 \
+            -storepass countaway-ci-wrong -keypass countaway-ci-wrong \
+            -alias wrong-test -keyalg RSA -keysize 2048 -validity 2 \
+            -dname "CN=CountAway CI Wrong Test"
+          keytool -exportcert -rfc \
+            -keystore "${WRONG_KEYSTORE}" -storepass countaway-ci-wrong \
+            -alias wrong-test -file "${WRONG_CERT}"
+
+          if PLAY_UPLOAD_STORE_PASSWORD=countaway-ci-test \
+             PLAY_UPLOAD_KEY_PASSWORD=countaway-ci-test \
+             bash scripts/sign-play-bundle.sh \
+               "${AAB}" "${TEST_DIR}/must-not-exist.aab" \
+               "${TEST_KEYSTORE}" upload-test "${WRONG_CERT}" \
+               "${BUNDLETOOL_JAR}" "${PACKAGE_ID}" "${VERSION}" "${VERSION_CODE}"; then
+            echo "Signing helper accepted a mismatched public certificate" >&2
+            exit 1
+          fi
+          test ! -e "${TEST_DIR}/must-not-exist.aab"
+
+          PLAY_UPLOAD_STORE_PASSWORD=countaway-ci-test \
+          PLAY_UPLOAD_KEY_PASSWORD=countaway-ci-test \
+            bash scripts/sign-play-bundle.sh \
+              "${AAB}" "${SIGNED_AAB}" \
+              "${TEST_KEYSTORE}" upload-test "${TEST_CERT}" \
+              "${BUNDLETOOL_JAR}" "${PACKAGE_ID}" "${VERSION}" "${VERSION_CODE}" \
+              "${RECEIPT}"
+
+          test -s "${SIGNED_AAB}"
+          test -s "${RECEIPT}"
+          grep -Fq "bundletool_validation=true" "${RECEIPT}"
+
+      - name: Upload validation evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: CountAway-android-ci-${{ github.sha }}
+          path: |
+            ci-evidence/
+            app/build/reports/
+            app/build/test-results/
+            app/build/outputs/apk/androidTest/debug/
+            app/build/outputs/bundle/release/app-release.aab
+          if-no-files-found: warn

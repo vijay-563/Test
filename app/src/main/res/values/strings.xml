@@ -209,7 +209,7 @@
     <string name="widget_days_info">Count down to a date or count up from it in calendar days. This is CountAway’s original widget.</string>
     <string name="widget_dayclock_info">Approximate days and hours. The date below is the event date. Values refresh periodically.\n≈ 3 d 6 h</string>
     <string name="widget_full_counter">Full counter (2×1)</string>
-    <string name="widget_full_counter_info">Years, months, days, hours and minutes, with the event date below. Values refresh periodically.\n3 d · 7 h 42 min</string>
+    <string name="widget_full_counter_info">Years, months, days, hours, minutes and seconds, with the event date below. Seconds tick live.\n3 d · 07:42:18</string>
     <string name="widget_snapshot_stamp">Last calculated %1$s</string>
     <string name="widget_snapshot_under_hour">Under 1 h</string>
     <string name="widget_snapshot_days_hours">≈ %1$s d %2$s h</string>

@@ -367,7 +367,7 @@
     <string name="widget_days_info">指定日まで、または指定日からの日数を暦日で数えます。時かぞえの定番ウィジェットです。</string>
     <string name="widget_dayclock_info">おおよその日数と時間を表示します。下段はイベントの日付です。数値は定期的に更新されます。\n約 3 日 6 時間</string>
     <string name="widget_full_counter">詳細カウント（2×1）</string>
-    <string name="widget_full_counter_info">年・月・日・時間・分を表示します。下段はイベントの日付です。数値は定期的に更新されます。\n3 日 · 7 時間 42 分</string>
+    <string name="widget_full_counter_info">年・月・日・時間・分・秒を表示します。秒はリアルタイムで更新されます。\n3 日 · 07:42:18</string>
     <string name="widget_snapshot_stamp">前回の計算：%1$s</string>
     <string name="widget_snapshot_under_hour">1 時間未満</string>
     <string name="widget_snapshot_days_hours">約 %1$s 日 %2$s 時間</string>
